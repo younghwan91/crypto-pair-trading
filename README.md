@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/brand/wordmark-dark.svg">
-  <img alt="crypto-pair-trading" src="docs/images/brand/wordmark-light.svg" height="52">
+  <img alt="crypto-pair-trading" src="docs/images/brand/wordmark-light.svg" width="320" height="52">
 </picture>
 
 # crypto-pair-trading
@@ -11,9 +11,9 @@
 
 Built for Binance futures research and live trading; package name `quantbox` is separate from [younghwan91/quantbox](https://github.com/younghwan91/quantbox).
 
+[![Tests](https://github.com/younghwan91/crypto-pair-trading/actions/workflows/tests.yml/badge.svg)](https://github.com/younghwan91/crypto-pair-trading/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![LinkedIn](https://img.shields.io/badge/LinkedIn-younghwan--chae-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/younghwan-chae/)
 
 [Quick start](#quick-start) · [Guide](docs/guide.md) · [Testing](docs/guide.md#testing--project-structure) · [한국어](README.ko.md)
 
@@ -22,18 +22,12 @@ Built for Binance futures research and live trading; package name `quantbox` is 
 ## Quick start
 
 ```bash
-git clone https://github.com/younghwan91/crypto-pair-trading.git
-cd crypto-pair-trading
+git clone https://github.com/younghwan91/crypto-pair-trading.git && cd crypto-pair-trading
 uv sync
-```
-
-Run the full pair filter and backtest pipeline offline, with no API keys and no network (the data is **synthetic**: one cointegrated pair plus two unrelated random walks):
-
-```bash
 uv run python -m quantbox.examples.offline_demo
 ```
 
-Real output (synthetic data, so the numbers only prove the engine runs, not that a strategy works):
+The demo runs the full pair filter and backtest pipeline offline on **synthetic** data (one cointegrated pair plus two unrelated random walks), with no API keys or network. You will see:
 
 ```text
 Pair filter (synthetic data):
@@ -45,7 +39,7 @@ Backtest (synthetic data, fees + slippage included):
 Return: 0.20% | Sharpe: 3.67 | Max DD: 0.01% | Win Rate: 100.0% | Trades: 1
 ```
 
-The script is [quantbox/examples/offline_demo.py](quantbox/examples/offline_demo.py); swap `synthetic_market()` for Binance data via `DataDownloader` (see [basic_usage.py](quantbox/examples/basic_usage.py)). For live trading (`TradingMode.LIVE`), copy `.env.example` to `.env` and export `BINANCE_API_KEY` and `BINANCE_API_SECRET`. This repo is not published on PyPI; install from source as above.
+These numbers come from synthetic data in [offline_demo.py](quantbox/examples/offline_demo.py) and only show that the engine runs, not that a strategy works. Swap `synthetic_market()` for Binance data via `DataDownloader` (see [basic_usage.py](quantbox/examples/basic_usage.py)). For live trading (`TradingMode.LIVE`), copy `.env.example` to `.env` and export `BINANCE_API_KEY` and `BINANCE_API_SECRET`. This repo is not on PyPI; install from source as above.
 
 ## What it does
 
@@ -84,7 +78,7 @@ See the [Module Guide](docs/guide.md#module-guide) for configuration options and
 
 ## Contributing
 
-Issues and pull requests are welcome. Run the test suite with `pytest tests/ -v` before opening a PR.
+Issues and pull requests are welcome. Run the test suite with `uv run --with pytest python -m pytest tests -q` before opening a PR.
 
 ## More from the same author
 
