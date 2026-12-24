@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, Dict, Any, List
 from queue import Queue
+import math
 import uuid
 
 
@@ -123,6 +124,9 @@ class OrderEvent(Event):
     is_pair_order: bool = False
     pair_symbol: str = ""  # The other symbol in the pair
     hedge_ratio: float = 1.0
+    
+    # Closes a position: must never open or flip one
+    reduce_only: bool = False
 
 
 @dataclass
@@ -261,14 +265,23 @@ def create_pair_orders(
     """
     Create pair of orders from a signal event.
     
-    Returns two OrderEvents - one for each leg of the pair trade.
+    Returns two OrderEvents - one for each leg of the pair trade. Only entry
+    signals (LONG/SHORT) can be sized from capital; exits must close the
+    quantities actually held. With a negative hedge ratio both legs trade on
+    the same side.
     """
+    if signal.signal_type not in (SignalType.LONG, SignalType.SHORT):
+        raise ValueError(f"Not an entry signal: {signal.signal_type}")
+    
     hedge_ratio = signal.hedge_ratio
+    if not math.isfinite(hedge_ratio) or hedge_ratio == 0:
+        raise ValueError(f"Invalid hedge ratio: {hedge_ratio}")
+    
     effective_capital = capital * (1 - 2 * fee_rate)
     
     # Calculate quantities
-    qty1_value = effective_capital / (1 + hedge_ratio)
-    qty2_value = hedge_ratio * qty1_value
+    qty1_value = effective_capital / (1 + abs(hedge_ratio))
+    qty2_value = abs(hedge_ratio) * qty1_value
     
     qty1 = qty1_value / price1
     qty2 = qty2_value / price2
@@ -282,6 +295,9 @@ def create_pair_orders(
         # Short spread: sell symbol1, buy symbol2
         side1 = OrderSide.SELL
         side2 = OrderSide.BUY
+    
+    if hedge_ratio < 0:
+        side2 = side1
     
     order1 = OrderEvent(
         symbol=signal.symbol1,
