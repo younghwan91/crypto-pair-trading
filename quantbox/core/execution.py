@@ -6,12 +6,12 @@ in both backtest and live trading modes.
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime, timezone
+from decimal import ROUND_FLOOR, Decimal
 from typing import Dict, List, Optional, Tuple
 import logging
 import time
-import math
 
 from quantbox.core.events import (
     OrderEvent, FillEvent, OrderSide, OrderType, EventQueue
@@ -20,6 +20,10 @@ from quantbox.core.config import Config
 
 
 logger = logging.getLogger('ExecutionHandler')
+
+
+class OrderStateUnknown(RuntimeError):
+    """An order may have been executed and the exchange cannot be asked."""
 
 
 class ExecutionHandler(ABC):
@@ -43,6 +47,14 @@ class ExecutionHandler(ABC):
     def get_current_price(self, symbol: str) -> float:
         """Get current price for a symbol."""
         pass
+    
+    def check_order(self, order: OrderEvent) -> Tuple[bool, str]:
+        """Check an order against the exchange rules without sending it."""
+        return True, "Valid"
+    
+    def round_quantity(self, quantity: float, symbol: str) -> float:
+        """Quantity that would be sent for this symbol."""
+        return quantity
     
     def calculate_slippage(self, price: float, side: OrderSide) -> float:
         """Calculate slippage-adjusted price."""
@@ -70,22 +82,15 @@ class BacktestExecutionHandler(ExecutionHandler):
         self.current_time: datetime = datetime.now(timezone.utc)
         self.order_history: List[OrderEvent] = []
         self.fill_history: List[FillEvent] = []
-        
-        # Simulation settings
-        self.use_ohlc_slippage = True  # Use high/low for slippage
-        self.current_ohlc: Dict[str, Dict] = {}  # symbol -> {open, high, low, close}
     
     def update_market_data(
         self, 
         timestamp: datetime,
-        prices: Dict[str, float],
-        ohlc: Optional[Dict[str, Dict]] = None
+        prices: Dict[str, float]
     ):
         """Update current market data for simulation."""
         self.current_time = timestamp
         self.current_prices = prices
-        if ohlc:
-            self.current_ohlc = ohlc
     
     def get_current_price(self, symbol: str) -> float:
         """Get current simulated price."""
@@ -93,22 +98,10 @@ class BacktestExecutionHandler(ExecutionHandler):
     
     def get_execution_price(self, symbol: str, side: OrderSide) -> float:
         """
-        Get execution price considering slippage.
-        
-        Uses OHLC data if available for more realistic simulation.
+        Current price plus slippage. The high and low of the bar are no limit:
+        orders fill at its close, so slippage happens after them.
         """
-        base_price = self.get_current_price(symbol)
-        
-        if self.use_ohlc_slippage and symbol in self.current_ohlc:
-            ohlc = self.current_ohlc[symbol]
-            if side == OrderSide.BUY:
-                # Buy at higher price (ask simulation)
-                return min(ohlc['high'], base_price * (1 + self.slippage))
-            else:
-                # Sell at lower price (bid simulation)
-                return max(ohlc['low'], base_price * (1 - self.slippage))
-        else:
-            return self.calculate_slippage(base_price, side)
+        return self.calculate_slippage(self.get_current_price(symbol), side)
     
     def execute_order(self, order: OrderEvent) -> Optional[FillEvent]:
         """
@@ -170,19 +163,33 @@ class LiveExecutionHandler(ExecutionHandler):
     Interfaces with exchange API for real order execution.
     """
     
+    ORDER_DOES_NOT_EXIST = -2013  # Binance error code
+    
+    # No code (network), unparsable reply (0), internal error or timeout: the
+    # order may have been accepted. Any other code is a definite rejection.
+    AMBIGUOUS_ERRORS = (None, 0, -1000, -1001, -1006, -1007)
+    FINAL_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED')
+    
     def __init__(self, config: Config, client=None):
         super().__init__(config)
         config.exchange.require_credentials()  # fail closed
-        self.client = client
+        self.set_client(client)
         self.leverage = config.risk.leverage
         self.max_retries = config.exchange.max_retries
         self.retry_delay = config.exchange.retry_delay
+        self.settle_seconds = 6.0  # longer than the default 5 s recvWindow
         
         # Symbol info cache
         self._symbol_info: Dict[str, Dict] = {}
     
     def set_client(self, client):
-        """Set the exchange client."""
+        """Set the exchange client; it must match the configured testnet flag."""
+        if client is not None and self.config.exchange.testnet:
+            if getattr(client, 'testnet', None) is False:
+                raise RuntimeError(
+                    "Config asks for the Binance testnet but the client is connected "
+                    "to the real exchange; create it with testnet=True."
+                )
         self.client = client
     
     def get_symbol_info(self, symbol: str) -> Optional[Dict]:
@@ -227,8 +234,14 @@ class LiveExecutionHandler(ExecutionHandler):
         step_size = info.get('step_size', 0.001)
         precision = info.get('quantity_precision', 3)
         
-        rounded = math.floor(quantity / step_size) * step_size
-        return round(rounded, precision)
+        # Round down, except that float residue (0.19999999999999998) counts as
+        # the full step: otherwise the last step of a position cannot be closed
+        step = Decimal(str(step_size))
+        steps = Decimal(str(quantity)) / step
+        nearest = steps.to_integral_value()
+        if abs(steps - nearest) > Decimal('1e-6'):
+            nearest = steps.to_integral_value(rounding=ROUND_FLOOR)
+        return round(float(nearest * step), precision)
     
     def round_price(self, price: float, symbol: str) -> float:
         """Round price to exchange-compatible precision."""
@@ -249,16 +262,27 @@ class LiveExecutionHandler(ExecutionHandler):
             return False, "Could not fetch symbol info"
         
         # Check minimum quantity
+        if order.quantity <= 0:
+            return False, "Quantity rounds to zero"
         if order.quantity < info.get('min_qty', 0):
             return False, f"Quantity below minimum: {order.quantity} < {info['min_qty']}"
         
-        # Check minimum notional
+        # Minimum notional; the exchange exempts reduce-only orders, and a
+        # small remainder must stay closable
+        if order.reduce_only:
+            return True, "Valid"
         price = self.get_current_price(order.symbol)
         notional = order.quantity * price
         if notional < info.get('min_notional', 0):
             return False, f"Notional below minimum: {notional} < {info['min_notional']}"
         
         return True, "Valid"
+    
+    def check_order(self, order: OrderEvent) -> Tuple[bool, str]:
+        """Validate what would actually be sent, i.e. the rounded quantity."""
+        return self.validate_order(
+            replace(order, quantity=self.round_quantity(order.quantity, order.symbol))
+        )
     
     def get_current_price(self, symbol: str) -> float:
         """Get current price from exchange."""
@@ -275,14 +299,15 @@ class LiveExecutionHandler(ExecutionHandler):
             logger.error("No exchange client configured")
             return None
         
-        # Validate order
-        is_valid, message = self.validate_order(order)
+        if order.order_type != OrderType.MARKET:
+            logger.error(f"Only MARKET orders are supported, got {order.order_type}")
+            return None
+        
+        is_valid, message = self.check_order(order)
         if not is_valid:
             logger.error(f"Order validation failed: {message}")
             return None
-        
-        # Round quantity
-        rounded_qty = self.round_quantity(order.quantity, order.symbol)
+        order = replace(order, quantity=self.round_quantity(order.quantity, order.symbol))
         
         # Set leverage
         try:
@@ -293,44 +318,111 @@ class LiveExecutionHandler(ExecutionHandler):
         except Exception as e:
             logger.warning(f"Could not set leverage: {e}")
         
-        # Execute with retry
+        result = self._submit_order(order)
+        if result is None:
+            return None
+        return self._fill_from_result(order, result)
+    
+    def _submit_order(self, order: OrderEvent) -> Optional[Dict]:
+        """
+        Send the order, resending only when it is known not to have arrived.
+        
+        A timeout can hide an accepted order, and Binance does not reject a
+        reused client id once the first order is filled, so a blind resend
+        could double the position.
+        """
+        params = {
+            'symbol': order.symbol,
+            'side': order.side.value,
+            'type': order.order_type.value,
+            'quantity': order.quantity,
+            'newClientOrderId': order.order_id,
+            'newOrderRespType': 'RESULT',  # the default ACK has no fill data
+        }
+        if order.reduce_only:
+            params['reduceOnly'] = 'true'
+        
         for attempt in range(self.max_retries):
             try:
-                result = self.client.futures_create_order(
-                    symbol=order.symbol,
-                    side=order.side.value,
-                    type=order.order_type.value,
-                    quantity=rounded_qty
-                )
-                
-                # Create fill event from result
-                fill = FillEvent(
-                    order_id=order.order_id,
-                    symbol=order.symbol,
-                    side=order.side,
-                    fill_quantity=float(result['executedQty']),
-                    fill_price=float(result.get('avgPrice', result.get('price', 0))),
-                    commission=0.0,  # Will be calculated from trades
-                    exchange_order_id=str(result['orderId']),
-                    execution_time=datetime.now(timezone.utc)
-                )
-                
-                logger.info(
-                    f"Order executed: {order.symbol} {order.side.value} "
-                    f"{fill.fill_quantity} @ {fill.fill_price}"
-                )
-                
-                return fill
-                
+                return self.client.futures_create_order(**params)
             except Exception as e:
-                logger.warning(
-                    f"Order execution attempt {attempt + 1} failed: {e}"
-                )
-                if attempt < self.max_retries - 1:
-                    time.sleep(self.retry_delay * (2 ** attempt))
+                logger.warning(f"Order execution attempt {attempt + 1} failed: {e}")
+                ambiguous = getattr(e, 'code', None) in self.AMBIGUOUS_ERRORS
+            
+            if ambiguous:
+                # Past the receive window a delayed request can no longer be accepted
+                time.sleep(self.settle_seconds)
+                result = self._find_order(order)
+                if result is not None:
+                    return result
+            elif attempt < self.max_retries - 1:
+                time.sleep(self.retry_delay * (2 ** attempt))
         
         logger.error(f"Failed to execute order after {self.max_retries} attempts")
         return None
+    
+    def _find_order(self, order: OrderEvent) -> Optional[Dict]:
+        """Look an order up by client id. None if it does not exist, raises if unknown."""
+        for attempt in range(self.max_retries):
+            try:
+                return self.client.futures_get_order(
+                    symbol=order.symbol, origClientOrderId=order.order_id
+                )
+            except Exception as e:
+                if getattr(e, 'code', None) == self.ORDER_DOES_NOT_EXIST:
+                    return None
+                logger.warning(f"Order lookup attempt {attempt + 1} failed: {e}")
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay * (2 ** attempt))
+        raise OrderStateUnknown(
+            f"Order {order.order_id} ({order.symbol} {order.side.value} {order.quantity}) "
+            f"may or may not have been executed; check the exchange"
+        )
+    
+    def _fill_from_result(self, order: OrderEvent, result: Dict) -> Optional[FillEvent]:
+        """
+        Build a fill from the exchange response, or None if nothing was executed.
+        
+        Raises OrderStateUnknown while the order can still be filled.
+        """
+        for attempt in range(self.max_retries):
+            if result.get('status') in self.FINAL_STATUSES:
+                break
+            if attempt:
+                time.sleep(self.retry_delay * (2 ** (attempt - 1)))
+            result = self._find_order(order) or result
+        
+        quantity = float(result.get('executedQty', 0))
+        price = float(result.get('avgPrice') or 0)
+        if result.get('status') not in self.FINAL_STATUSES or (quantity > 0 and price <= 0):
+            raise OrderStateUnknown(
+                f"Order {order.order_id} ({order.symbol} {order.side.value} {order.quantity}) "
+                f"is accepted but unsettled: status={result.get('status')}, "
+                f"executedQty={quantity}, avgPrice={price}; check the exchange"
+            )
+        if quantity <= 0:
+            logger.error(
+                f"Order {order.order_id} ({order.symbol}) not filled: "
+                f"status={result.get('status')}, executedQty={quantity}, avgPrice={price}"
+            )
+            return None
+        
+        fill = FillEvent(
+            order_id=order.order_id,
+            symbol=order.symbol,
+            side=order.side,
+            fill_quantity=quantity,
+            fill_price=price,
+            # The order response has no commission; estimate it from the fee rate
+            commission=self.calculate_commission(quantity, price),
+            exchange_order_id=str(result['orderId']),
+            execution_time=datetime.now(timezone.utc)
+        )
+        logger.info(
+            f"Order executed: {order.symbol} {order.side.value} "
+            f"{fill.fill_quantity} @ {fill.fill_price}"
+        )
+        return fill
     
     def close_position(self, symbol: str, quantity: float) -> Optional[FillEvent]:
         """Close an existing position."""
@@ -340,7 +432,8 @@ class LiveExecutionHandler(ExecutionHandler):
             symbol=symbol,
             side=side,
             quantity=abs(quantity),
-            order_type=OrderType.MARKET
+            order_type=OrderType.MARKET,
+            reduce_only=True
         )
         
         return self.execute_order(order)
@@ -363,45 +456,35 @@ class LiveExecutionHandler(ExecutionHandler):
         return fills
     
     def get_account_balance(self, asset: str = 'USDT') -> float:
-        """Get available account balance."""
-        try:
-            balances = self.client.futures_account_balance()
-            for balance in balances:
-                if balance['asset'] == asset:
-                    return float(balance['availableBalance'])
-            return 0.0
-        except Exception as e:
-            logger.error(f"Error fetching account balance: {e}")
-            return 0.0
+        """Get available account balance. Raises if the exchange cannot be asked."""
+        for balance in self.client.futures_account_balance():
+            if balance['asset'] == asset:
+                return float(balance['availableBalance'])
+        return 0.0
     
     def get_open_positions(self) -> List[Dict]:
-        """Get list of open positions."""
-        try:
-            positions = self.client.futures_account()['positions']
-            return [
-                {
-                    'symbol': pos['symbol'],
-                    'quantity': float(pos['positionAmt']),
-                    'entry_price': float(pos['entryPrice']),
-                    'unrealized_pnl': float(pos['unrealizedProfit']),
-                    'leverage': int(pos['leverage'])
-                }
-                for pos in positions
-                if abs(float(pos['positionAmt'])) > 0
-            ]
-        except Exception as e:
-            logger.error(f"Error fetching positions: {e}")
-            return []
+        """Get list of open positions. Raises if the exchange cannot be asked."""
+        return [
+            {
+                'symbol': pos['symbol'],
+                'quantity': float(pos['positionAmt']),
+                'entry_price': float(pos['entryPrice']),
+                'unrealized_pnl': float(pos['unrealizedProfit']),
+                'leverage': int(pos['leverage'])
+            }
+            for pos in self.client.futures_account()['positions']
+            if abs(float(pos['positionAmt'])) > 0
+        ]
 
 
 def create_execution_handler(config: Config, client=None) -> ExecutionHandler:
     """
     Factory function to create appropriate execution handler.
+    
+    Only LIVE sends orders to the exchange; PAPER fills are simulated.
     """
     from quantbox.core.config import TradingMode
     
-    if config.mode == TradingMode.BACKTEST:
-        return BacktestExecutionHandler(config)
-    else:
-        handler = LiveExecutionHandler(config, client)
-        return handler
+    if config.mode == TradingMode.LIVE:
+        return LiveExecutionHandler(config, client)
+    return BacktestExecutionHandler(config)

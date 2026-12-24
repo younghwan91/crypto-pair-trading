@@ -105,6 +105,10 @@ class Position:
                 
                 if self.is_flat:
                     self.avg_entry_price = 0.0
+                elif self.quantity * fill_qty > 0:
+                    # Reversed: the remainder is a new position at this price
+                    self.avg_entry_price = fill.fill_price
+                    self.entry_time = fill.execution_time
         
         self.current_price = fill.fill_price
         self.commission_paid += fill.commission
@@ -194,6 +198,8 @@ class Portfolio:
         self.equity_curve: List[PortfolioSnapshot] = []
         self.trades: List[Dict] = []
         self.peak_equity = initial_capital
+        self.closed_realized_pnl = 0.0  # from positions no longer held
+        self.total_commission = 0.0  # every fill, entries included
         
         # Timestamp
         self.current_time = datetime.now(timezone.utc)
@@ -213,8 +219,10 @@ class Portfolio:
     
     @property
     def total_realized_pnl(self) -> float:
-        """Total realized PnL."""
-        return sum(pos.realized_pnl for pos in self.positions.values())
+        """Total realized PnL, closed positions included."""
+        return self.closed_realized_pnl + sum(
+            pos.realized_pnl for pos in self.positions.values()
+        )
     
     @property
     def current_drawdown(self) -> float:
@@ -255,6 +263,8 @@ class Portfolio:
         
         position = self.positions[symbol]
         old_quantity = position.quantity
+        old_entry_price = position.avg_entry_price
+        self.total_commission += fill.commission
         
         # Update position
         position.update_from_fill(fill)
@@ -267,24 +277,42 @@ class Portfolio:
             self.cash += fill_value - fill.commission
         
         # Record trade if position changed direction or closed
-        if (old_quantity * position.quantity < 0) or position.is_flat:
-            self._record_trade(fill, old_quantity, position)
+        reversed_side = old_quantity * position.quantity < 0
+        if reversed_side or position.is_flat:
+            # On a reversal part of this fill's commission opens the new side
+            opening = (
+                fill.commission * abs(position.quantity) / fill.fill_quantity
+                if reversed_side else 0.0
+            )
+            position.commission_paid -= opening
+            self._record_trade(fill, old_quantity, old_entry_price, position)
+            
+            # The next trade on this symbol starts from zero
+            self.closed_realized_pnl += position.realized_pnl
+            position.realized_pnl = 0.0
+            position.commission_paid = opening
         
         # Clean up flat positions
         if position.is_flat:
             del self.positions[symbol]
     
-    def _record_trade(self, fill: FillEvent, old_quantity: float, position: Position):
+    def _record_trade(
+        self,
+        fill: FillEvent,
+        old_quantity: float,
+        entry_price: float,
+        position: Position
+    ):
         """Record a completed trade."""
         trade_record = {
             'timestamp': fill.execution_time,
             'symbol': fill.symbol,
             'side': 'SELL' if old_quantity > 0 else 'BUY',
             'quantity': abs(old_quantity),
-            'entry_price': position.avg_entry_price if not position.is_flat else 0,
+            'entry_price': entry_price,
             'exit_price': fill.fill_price,
             'realized_pnl': position.realized_pnl,
-            'commission': fill.commission,
+            'commission': position.commission_paid,  # entry and exit fills
         }
         self.trades.append(trade_record)
     
@@ -382,7 +410,7 @@ class Portfolio:
             'gross_profit': gross_profit,
             'gross_loss': gross_loss,
             'avg_trade_pnl': np.mean([t['realized_pnl'] for t in self.trades]) if self.trades else 0,
-            'total_commission': sum(t['commission'] for t in self.trades),
+            'total_commission': self.total_commission,
         }
     
     def get_equity_dataframe(self) -> pd.DataFrame:
@@ -424,4 +452,6 @@ class Portfolio:
         self.equity_curve.clear()
         self.trades.clear()
         self.peak_equity = self.initial_capital
+        self.closed_realized_pnl = 0.0
+        self.total_commission = 0.0
         self.current_time = datetime.now(timezone.utc)

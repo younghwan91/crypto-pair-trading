@@ -12,6 +12,13 @@ from quantbox.core.config import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)  # Config creates its data folders here
+    for name in ("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_TESTNET"):
+        monkeypatch.delenv(name, raising=False)
+
+
 class TestExchangeConfig:
     """Tests for ExchangeConfig."""
     
