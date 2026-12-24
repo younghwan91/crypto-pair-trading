@@ -298,27 +298,26 @@ class BacktestAnalyzer:
         import os
         os.makedirs(output_dir, exist_ok=True)
         
-        # Generate plots
+        # Generate plots; a plot without data is left out
         plots = {}
         
         if HAS_MATPLOTLIB:
-            plots['equity'] = os.path.join(output_dir, f"{report_name}_equity.png")
-            self.plot_equity_curve(save_path=plots['equity'])
-            plt.close()
-            
-            plots['drawdown'] = os.path.join(output_dir, f"{report_name}_drawdown.png")
-            self.plot_drawdown(save_path=plots['drawdown'])
-            plt.close()
-            
-            plots['trades'] = os.path.join(output_dir, f"{report_name}_trades.png")
-            self.plot_trade_analysis(save_path=plots['trades'])
-            plt.close()
+            for name, plot in (
+                ('equity', self.plot_equity_curve),
+                ('drawdown', self.plot_drawdown),
+                ('trades', self.plot_trade_analysis),
+            ):
+                filename = f"{report_name}_{name}.png"
+                fig = plot(save_path=os.path.join(output_dir, filename))
+                if fig is not None:
+                    plots[name] = filename  # relative to the report
+                    plt.close(fig)
         
         # Generate HTML
         html = self._generate_html_report(plots)
         
         report_path = os.path.join(output_dir, f"{report_name}.html")
-        with open(report_path, 'w') as f:
+        with open(report_path, 'w', encoding='utf-8') as f:
             f.write(html)
         
         logger.info(f"Report saved to {report_path}")
@@ -347,6 +346,7 @@ class BacktestAnalyzer:
 <!DOCTYPE html>
 <html>
 <head>
+    <meta charset="utf-8">
     <title>Backtest Report</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }}

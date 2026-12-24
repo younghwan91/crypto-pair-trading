@@ -1,5 +1,10 @@
 """
 Streamlit dashboard for backtesting and analysis.
+
+    python -m quantbox.ui.dashboard --results results.pkl
+
+shows results saved with pickle.dump(results, file). To run backtests from the
+dashboard, call run_dashboard(data=...) in a script started by `streamlit run`.
 """
 
 import logging
@@ -11,16 +16,14 @@ logger = logging.getLogger('Dashboard')
 
 def run_dashboard(
     results: Dict = None,
-    data: Dict[str, pd.DataFrame] = None,
-    port: int = 8501
+    data: Dict[str, pd.DataFrame] = None
 ):
     """
-    Run Streamlit dashboard.
+    Show the dashboard. Call it from a script started by `streamlit run`.
     
     Args:
         results: Pre-loaded backtest results
         data: Pre-loaded market data
-        port: Port to run on
     """
     try:
         import streamlit as st
@@ -40,12 +43,8 @@ def create_dashboard_app(
     
     try:
         import streamlit as st
-        from quantbox.ui.components import (
-            plot_equity_curve, plot_drawdown, plot_trades,
-            metrics_card, plot_monthly_heatmap
-        )
+        import plotly  # noqa: F401  (needed by the charts)
         from quantbox.backtest.runner import BacktestRunner, BacktestConfig
-        from quantbox.backtest.metrics import calculate_monthly_returns
     except ImportError as e:
         print(f"Required dependencies not installed: {e}")
         return
@@ -66,12 +65,12 @@ def create_dashboard_app(
         
         mode = st.selectbox(
             "Mode",
-            ["Backtest", "Analysis", "Optimization"]
+            ["Backtest", "Analysis"]
         )
         
         st.divider()
         
-        if mode == "Backtest":
+        if mode == "Backtest" and data is not None:
             st.subheader("Backtest Parameters")
             
             initial_capital = st.number_input(
@@ -107,15 +106,25 @@ def create_dashboard_app(
             
             st.divider()
             
-            run_backtest = st.button("🚀 Run Backtest", type="primary")
+            if st.button("🚀 Run Backtest", type="primary"):
+                config = BacktestConfig(
+                    initial_capital=float(initial_capital),
+                    trading_fee=trading_fee,
+                    entry_zscore=entry_zscore,
+                    exit_zscore=exit_zscore
+                )
+                with st.spinner("Running backtest..."):
+                    st.session_state['results'] = BacktestRunner(config).run_backtest(
+                        data, progress=False
+                    )
+    
+    results = st.session_state.get('results', results)
     
     # Main content
     if mode == "Backtest":
         _render_backtest_tab(results)
     elif mode == "Analysis":
         _render_analysis_tab(results, data)
-    elif mode == "Optimization":
-        _render_optimization_tab(data)
 
 
 def _render_backtest_tab(results: Dict = None):
@@ -129,15 +138,9 @@ def _render_backtest_tab(results: Dict = None):
         return
     
     if results is None:
-        st.info("📊 Run a backtest to see results here, or load existing results.")
-        
-        # Upload option
-        uploaded_file = st.file_uploader("Upload Results (pickle)", type=['pkl'])
-        if uploaded_file:
-            import pickle
-            results = pickle.load(uploaded_file)
-        else:
-            return
+        # No upload: unpickling a visitor's file would run their code here
+        st.info("📊 No results yet. Start with --results FILE, or pass data to run a backtest.")
+        return
     
     metrics = results.get('metrics')
     equity_curve = results.get('equity_curve', pd.DataFrame())
@@ -258,75 +261,46 @@ def _render_analysis_tab(results: Dict = None, data: Dict = None):
         st.dataframe(pair_perf, use_container_width=True)
 
 
-def _render_optimization_tab(data: Dict = None):
-    """Render optimization tab."""
-    try:
-        import streamlit as st
-        from quantbox.ui.components import plot_convergence, plot_optimization_surface
-    except ImportError:
-        return
-    
-    st.subheader("🎯 Parameter Optimization")
-    
-    col1, col2 = st.columns([1, 2])
-    
-    with col1:
-        st.markdown("**Optimization Settings**")
-        
-        method = st.selectbox(
-            "Method",
-            ["Differential Evolution", "Grid Search", "Random Search", "Bayesian"]
-        )
-        
-        objective = st.selectbox(
-            "Objective",
-            ["Sharpe Ratio", "Calmar Ratio", "Total Return", "Profit Factor"]
-        )
-        
-        st.markdown("**Parameter Bounds**")
-        
-        entry_z_min = st.number_input("Entry Z-Score Min", value=1.0)
-        entry_z_max = st.number_input("Entry Z-Score Max", value=3.0)
-        
-        exit_z_min = st.number_input("Exit Z-Score Min", value=0.1)
-        exit_z_max = st.number_input("Exit Z-Score Max", value=1.5)
-        
-        if st.button("🚀 Run Optimization", type="primary"):
-            st.info("Optimization started... This may take a while.")
-    
-    with col2:
-        st.markdown("**Results**")
-        st.info("Run optimization to see results here")
-
-
 # CLI entry point
 def main():
-    """Main entry point for CLI."""
+    """Start a Streamlit server that shows this dashboard."""
     import argparse
-    
-    parser = argparse.ArgumentParser(description="QuantBox Dashboard")
-    parser.add_argument("--port", type=int, default=8501, help="Port to run on")
-    parser.add_argument("--results", type=str, help="Path to results file")
-    
-    args = parser.parse_args()
-    
-    results = None
-    if args.results:
-        import pickle
-        with open(args.results, 'rb') as f:
-            results = pickle.load(f)
-    
-    # Run with streamlit
     import subprocess
     import sys
     
-    subprocess.run([
-        sys.executable, "-m", "streamlit", "run",
-        __file__,
+    parser = argparse.ArgumentParser(description="QuantBox Dashboard")
+    parser.add_argument("--port", type=int, default=8501, help="Port to run on")
+    parser.add_argument("--results", type=str, help="Pickled results; only open files you trust")
+    args = parser.parse_args()
+    
+    command = [
+        sys.executable, "-m", "streamlit", "run", __file__,
         "--server.port", str(args.port)
-    ])
+    ]
+    if args.results:
+        command += ["--", args.results]
+    raise SystemExit(subprocess.run(command).returncode)
+
+
+def _streamlit_page(argv):
+    """Body of the page when Streamlit runs this file."""
+    results = None
+    if len(argv) > 1:
+        import pickle
+        with open(argv[1], 'rb') as f:
+            results = pickle.load(f)
+    create_dashboard_app(results)
 
 
 if __name__ == "__main__":
-    # When run directly by streamlit
-    create_dashboard_app()
+    import sys
+    
+    try:
+        from streamlit.runtime import exists as in_streamlit
+    except ImportError:
+        raise SystemExit("Streamlit is not installed: uv run --with streamlit --with plotly "
+                         "python -m quantbox.ui.dashboard")
+    if in_streamlit():
+        _streamlit_page(sys.argv)
+    else:
+        main()
