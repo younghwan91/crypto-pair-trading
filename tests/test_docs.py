@@ -33,6 +33,7 @@ def test_guide_examples_run(monkeypatch, tmp_path):
     for block in python_blocks(GUIDES[0]):
         exec(compile(block, GUIDES[0], "exec"), namespace)
     assert namespace["klines"].keys() == {"BTCUSDT", "ETHUSDT"}
+    assert namespace["engine_results"]["metrics"]["total_trades"] > 0
     assert namespace["grid"].best_metrics.total_trades > 0
 
 

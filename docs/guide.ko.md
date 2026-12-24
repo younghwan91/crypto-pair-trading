@@ -191,6 +191,23 @@ for timestamp in a.index[240:300]:
         print(timestamp, signal["type"].value, f"z={signal['z_score']:.2f}")
 ```
 
+`TradingEngine`은 모든 모드에서 같은 함수로 움직인다. 함수는 봉마다 호출되며, 신호를 반환하는 것이 아니라 엔진에 직접 넘겨야 한다.
+
+```python
+from quantbox import Config, TradingEngine
+
+pair = PairTradingStrategy(config={"entry_zscore": 2.0, "exit_zscore": 0.5})
+pair.initialize_pair("AAAUSDT", "BBBUSDT", a.iloc[:240], b.iloc[:240])
+
+def strategy_func(engine, timestamp, bars):  # also for run_live
+    for s in pair.on_bar(timestamp, bars):
+        engine.generate_signal(s["symbol1"], s["symbol2"], s["type"], s["z_score"], s["hedge_ratio"])
+
+engine = TradingEngine(Config())
+engine_results = engine.run_backtest({s: df.iloc[240:] for s, df in data.items()}, strategy_func, progress=False)
+print(engine_results["metrics"]["total_trades"])
+```
+
 | 조건 | 신호 | 동작 |
 |---|---|---|
 | `z >= entry_zscore` | `SHORT` | 스프레드 숏 (A 매도, B 매수) |
@@ -220,6 +237,8 @@ if wfa_results:  # empty when no parameters reach min_trades in training
     print(wfa_results["summary"])
 ```
 
+데이터는 심볼별 DataFrame의 dict다. 인덱스는 봉 시각(`pd.DatetimeIndex`, 시간대가 없으면 UTC)이고 `Close`는 필수다. `Open`, `High`, `Low`가 없으면 `Close`와 같다고 본다.
+
 창마다 `formation_periods` 봉으로 페어를 고르고 `trading_periods` 봉 동안 거래한다. 필터를 통과한 페어 중 형성 구간 마지막 봉의 |z|가 `entry_zscore` 이상 5 이하인 것만 거래한다. 창의 마지막 봉까지 열려 있는 포지션은 청산하므로(`end_of_window`) `max_holding_periods`는 `trading_periods`보다 짧을 때만 의미가 있다. `pair_selector`를 넘기지 않으면 `min_correlation`과 `max_cointegration_pvalue`를 적용한 기본 필터를 쓴다. 페어의 자본은 두 다리에 나눠 배분하고 수수료와 슬리피지는 진입과 청산에 모두 매긴다. 주문은 신호가 나온 봉의 종가에 체결된다. 비율 지표는 봉 간격에 맞춰 연율화한다.
 
 **주요 성과 지표**: `total_return_pct`, `annualized_return`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `win_rate`, `profit_factor`.
@@ -236,7 +255,7 @@ grid = GridSearchOptimizer(
     param_bounds={"entry_zscore": (1.0, 2.0), "exit_zscore": (0.25, 0.75)},
     param_steps={"entry_zscore": 2, "exit_zscore": 2},
 ).optimize(data, progress=False)
-print(grid.best_params, grid.best_score)
+print(grid.best_params, grid.best_score)  # 거래한 파라미터가 없으면 None
 
 de = DifferentialEvolutionOptimizer(
     param_bounds={"entry_zscore": (1.0, 2.5)}, population_size=4, max_iterations=1, seed=0

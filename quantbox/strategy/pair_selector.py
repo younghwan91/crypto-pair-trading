@@ -82,9 +82,6 @@ class PairSelector:
         self.preprocessor = preprocessor or DataPreprocessor()
         self.max_pairs = max_pairs
         self.n_jobs = n_jobs
-        
-        # Cache
-        self._candidates_cache: Dict[Tuple, PairCandidate] = {}
     
     def select_pairs(
         self,
@@ -304,11 +301,8 @@ class PairSelector:
             
             return score
         
-        # Calculate and sort
-        for c in candidates:
-            c.combined_score = calculate_rank_score(c)
-        
-        candidates.sort(key=lambda x: x.combined_score, reverse=True)
+        # combined_score is an input: overwriting it would change the next ranking
+        candidates.sort(key=calculate_rank_score, reverse=True)
         
         return candidates
     
@@ -335,10 +329,6 @@ class PairSelector:
             })
         
         return pd.DataFrame(records)
-    
-    def clear_cache(self):
-        """Clear the candidates cache."""
-        self._candidates_cache.clear()
 
 
 def select_pairs_from_data(
@@ -351,7 +341,9 @@ def select_pairs_from_data(
     
     Args:
         data: Dict of symbol -> OHLCV DataFrame
-        config: Optional configuration for filter thresholds
+        config: Optional limits: min_correlation, max_correlation, coint_pvalue,
+            min_half_life, max_half_life, min_hedge_ratio, max_hedge_ratio,
+            stationarity_pvalue, max_pairs
         progress: Show progress bar
         
     Returns:
@@ -363,6 +355,12 @@ def select_pairs_from_data(
     )
     
     config = config or {}
+    unknown = config.keys() - {
+        'min_correlation', 'max_correlation', 'coint_pvalue', 'min_half_life', 'max_half_life',
+        'min_hedge_ratio', 'max_hedge_ratio', 'stationarity_pvalue', 'max_pairs'
+    }
+    if unknown:
+        raise ValueError(f"Unknown settings: {sorted(unknown)}")
     
     # Create pipeline with config
     pipeline = FilterPipeline([

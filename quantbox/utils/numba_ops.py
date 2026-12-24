@@ -117,7 +117,7 @@ def calculate_half_life(spread: np.ndarray) -> float:
 @jit(nopython=True, cache=True)
 def calculate_hurst_exponent(
     prices: np.ndarray,
-    max_lag: int = 20
+    max_lag: int = 100
 ) -> float:
     """
     Calculate Hurst exponent for mean-reversion detection.
@@ -130,7 +130,7 @@ def calculate_hurst_exponent(
     
     Args:
         prices: Price or spread series (levels, not returns)
-        max_lag: Maximum lag
+        max_lag: Lags stay below this and a quarter of the series
         
     Returns:
         Hurst exponent
@@ -139,7 +139,7 @@ def calculate_hurst_exponent(
     if n < 100:
         return 0.5  # Default to random walk
     
-    lags = np.arange(2, max(4, min(max_lag + 1, n // 2)))
+    lags = np.arange(2, max(4, min(max_lag, n // 4)))
     tau = np.empty(len(lags))
     for i, lag in enumerate(lags):
         tau[i] = np.std(prices[lag:] - prices[:-lag])
@@ -236,7 +236,9 @@ def correlation_matrix(returns: np.ndarray) -> np.ndarray:
                     cov += (returns[i, k] - means[i]) * (returns[j, k] - means[j])
                 cov /= n_periods
                 
-                if stds[i] > 1e-10 and stds[j] > 1e-10:
+                if np.isnan(cov):
+                    corr[i, j] = np.nan
+                elif stds[i] > 1e-10 and stds[j] > 1e-10:
                     corr[i, j] = cov / (stds[i] * stds[j])
                 else:
                     corr[i, j] = 0.0

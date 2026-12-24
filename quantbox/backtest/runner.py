@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from tqdm import tqdm
 
 from quantbox.core.config import Config
-from quantbox.core.timeline import build_timeline, drop_bad_bars, infer_periods_per_year
+from quantbox.core.timeline import bars_by_time, build_timeline, drop_bad_bars, infer_periods_per_year
 from quantbox.core.events import SignalType, SignalEvent, EXIT_SIGNALS
 from quantbox.strategy.pair_strategy import PairTradingStrategy
 from quantbox.strategy.filters import create_default_pipeline
@@ -94,9 +94,22 @@ class BacktestRunner:
     
     def __init__(
         self,
-        config: BacktestConfig = None
+        config: BacktestConfig = None,
+        selection_cache: Dict = None
     ):
+        """
+        Args:
+            config: Backtest settings
+            selection_cache: Dict that keeps the pairs found by the default
+                selector. Share one between runs on the SAME data, as the
+                optimizers do: most parameters do not change the selection,
+                which takes nearly all the time.
+        """
         self.config = config or BacktestConfig()
+        if not isinstance(self.config, BacktestConfig):
+            raise TypeError("BacktestRunner needs quantbox.backtest.BacktestConfig, "
+                            f"not {type(config).__module__}.{type(config).__name__}")
+        self.selection_cache = selection_cache
         
         # Results storage
         self.trades: List[TradeRecord] = []
@@ -128,6 +141,7 @@ class BacktestRunner:
             Dict with results and metrics
         """
         # Initialize
+        self._pairs_passed = self._pairs_traded = 0
         self.trades = []
         self.equity_curve = []
         self.pair_performance = {}
@@ -143,6 +157,7 @@ class BacktestRunner:
                 'max_holding_periods': self.config.max_holding_periods,
             })
         
+        cacheable = pair_selector is None and self.selection_cache is not None
         if pair_selector is None:
             pair_selector = self._default_selector()
         
@@ -160,8 +175,18 @@ class BacktestRunner:
         for window_start, window_end, trade_start, trade_end in iterator:
             self._process_window(
                 data, window_start, window_end, trade_start, trade_end,
-                pair_selector, strategy
+                pair_selector, strategy, cacheable
             )
+        
+        if not self.trades:
+            # In a parameter search this is normal and the optimizer reports it
+            level = logging.INFO if self.selection_cache is not None else logging.WARNING
+            logger.log(level, (
+                f"No trades: {len(data)} symbols, {len(timestamps)} bars, {len(windows)} windows of "
+                f"{self.config.formation_periods} + {self.config.trading_periods} bars. "
+                f"Pairs that passed the filters: {self._pairs_passed}; beyond the entry z-score: "
+                f"{self._pairs_traded}. A pair needs 100 common bars in the formation period."
+            ))
         
         # Calculate final metrics
         results = self._compile_results()
@@ -210,7 +235,8 @@ class BacktestRunner:
         trade_start: datetime,
         trade_end: datetime,
         pair_selector: PairSelector,
-        strategy: PairTradingStrategy
+        strategy: PairTradingStrategy,
+        cacheable: bool = False
     ):
         """Process a single trading window."""
         
@@ -222,12 +248,23 @@ class BacktestRunner:
         }
         
         # Select pairs for this window
-        candidates = pair_selector.select_pairs(formation_data, progress=False)
+        key = (formation_start, formation_end,
+               self.config.min_correlation, self.config.max_cointegration_pvalue)
+        candidates = self.selection_cache.get(key) if cacheable else None
+        if candidates is None:
+            candidates = pair_selector.select_pairs(formation_data, progress=False)
+            if cacheable:
+                if len(self.selection_cache) >= 10_000:  # searching the window length itself
+                    self.selection_cache.clear()
+                self.selection_cache[key] = candidates
         tradeable = pair_selector.select_tradeable_pairs(
             candidates,
             min_z_score=self.config.entry_zscore,
             max_z_score=5.0
         )
+        
+        self._pairs_passed += len(candidates)
+        self._pairs_traded += len(tradeable)
         
         # Limit pairs
         pairs_to_trade = tradeable[:self.config.max_pairs_per_window]
@@ -264,6 +301,7 @@ class BacktestRunner:
         """Simulate trading for a period."""
         
         timestamps = build_timeline(data)
+        bars = {symbol: bars_by_time(df) for symbol, df in data.items()}
         
         # Track positions
         positions: Dict[Tuple, Dict] = {}  # pair -> position info
@@ -275,17 +313,7 @@ class BacktestRunner:
             is_last_bar = timestamp == timestamps[-1]
             
             # Prepare bar data
-            bar_data = {}
-            for symbol, df in data.items():
-                if timestamp in df.index:
-                    row = df.loc[timestamp]
-                    bar_data[symbol] = {
-                        'open': row['Open'],
-                        'high': row['High'],
-                        'low': row['Low'],
-                        'close': row['Close'],
-                        'volume': row.get('Volume', 0)
-                    }
+            bar_data = {s: b[timestamp] for s, b in bars.items() if timestamp in b}
             last_bars.update(bar_data)
             
             for pos in positions.values():

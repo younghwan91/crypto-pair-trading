@@ -62,8 +62,11 @@ def test_dashboard_run_button_runs_a_backtest():
     assert not app.exception and len(app.metric) == 6
 
 
-def test_dashboard_command_listens_locally_by_default(monkeypatch):
+def test_dashboard_command_listens_locally_by_default(monkeypatch, tmp_path):
     from quantbox.ui import dashboard
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "r.pkl").touch()
 
     commands = []
     monkeypatch.setattr("subprocess.run", lambda cmd: commands.append(cmd) or type("R", (), {"returncode": 0}))
@@ -72,3 +75,12 @@ def test_dashboard_command_listens_locally_by_default(monkeypatch):
         dashboard.main()
     assert commands[0][commands[0].index("--server.address") + 1] == "localhost"
     assert commands[0][-2:] == ["--", "r.pkl"]
+
+
+def test_dashboard_names_a_missing_results_file(monkeypatch, capsys):
+    from quantbox.ui import dashboard
+
+    monkeypatch.setattr("sys.argv", ["dashboard", "--results", "nope.pkl"])
+    with pytest.raises(SystemExit):
+        dashboard.main()
+    assert "no such file: nope.pkl" in capsys.readouterr().err

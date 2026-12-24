@@ -12,13 +12,15 @@ from quantbox.backtest.metrics import PerformanceMetrics
 from quantbox.backtest.runner import BacktestRunner
 from quantbox.data.cache import DataCache
 from quantbox.data.preprocessor import DataPreprocessor
-from quantbox.optimization.optimizer import GridSearchOptimizer
+from quantbox.optimization.optimizer import GridSearchOptimizer, optimize_strategy
 from quantbox.optimization.sensitivity import SensitivityAnalyzer, SensitivityResult
 from quantbox.strategy.filters import (
     CointegrationFilter, CorrelationFilter, FilterPipeline, HalfLifeFilter, HurstFilter, StationarityFilter,
 )
-from quantbox.strategy.pair_selector import PairSelector
-from quantbox.utils.numba_ops import calculate_hurst_exponent, calculate_rolling_zscore, rolling_correlation
+from quantbox.strategy.pair_selector import PairCandidate, PairSelector, select_pairs_from_data
+from quantbox.utils.numba_ops import (
+    calculate_hurst_exponent, calculate_rolling_zscore, correlation_matrix, rolling_correlation,
+)
 from tests.test_backtest_accounting import CLOSE, OPEN, flat, run, sig
 from tests.test_data_integrity import FakeFutures, downloader  # noqa: F401  (fixture)
 
@@ -50,6 +52,39 @@ def test_filters_accept_a_cointegrated_pair_and_reject_random_walks(filter_):
     a, b, c = (pd.Series(np.exp(x)) for x in (2 * walks[:, 0] + spread, walks[:, 0], walks[:, 1]))
     assert filter_.apply(a, b).passed
     assert not filter_.apply(b, c).passed
+
+
+def test_row_order_does_not_change_the_result():
+    data = flat("AB")
+    data["A"].iloc[23:, :4] = 110.0
+    script = {0: sig(OPEN), 5: sig(CLOSE)}
+    expected = run(data, script)["trades"]
+    reversed_rows = {s: df.iloc[::-1] for s, df in data.items()}
+    pd.testing.assert_frame_equal(run(reversed_rows, script)["trades"], expected)
+
+
+def test_close_alone_is_enough():
+    data = {s: df[["Close"]] for s, df in flat("AB").items()}
+    assert len(run(data, {0: sig(OPEN)})["trades"]) == 1
+
+
+@pytest.mark.parametrize("spoil, message", [
+    (lambda df: df.reset_index(drop=True), "B: the index must hold the bar times"),
+    (lambda df: df.set_axis(df.index.astype(str)), "B: the index must hold the bar times"),
+    (lambda df: df.tz_localize("UTC"), "A has naive bar times but B has a time zone"),
+    (lambda df: df.rename(columns=str.lower), "B: no 'Close' column"),
+    (lambda df: df.astype(str), "B: 'Close' must be numeric"),
+])
+def test_unusable_data_is_named(spoil, message):
+    data = flat("AB")
+    data["B"] = spoil(data["B"])
+    with pytest.raises(ValueError, match=message):
+        run(data, {})
+
+
+def test_a_backtest_that_cannot_trade_says_why(caplog):
+    run(flat("AB", bars=10), {})
+    assert "No trades: 2 symbols, 10 bars, 0 windows" in caplog.text
 
 
 def test_one_bad_bar_does_not_remove_a_symbol():
@@ -85,6 +120,32 @@ def test_nan_is_not_reported_as_at_the_mean():
     assert np.isnan(rolling_correlation(x, np.arange(30.0), 5)[22])
 
 
+def test_correlation_with_missing_data_is_unknown():
+    returns = np.random.default_rng(0).normal(size=(3, 50))
+    returns[0, 5] = np.nan
+    matrix = correlation_matrix(returns)
+    assert np.isnan(matrix[0, 1]) and np.isfinite(matrix[1, 2])
+
+
+def test_hurst_implementations_agree():
+    spread = lfilter([1], [1, -0.9], np.random.default_rng(0).normal(size=240))
+    expected = HurstFilter()._calculate_hurst(spread)
+    assert DataPreprocessor().calculate_hurst_exponent(pd.Series(spread)) == pytest.approx(expected)
+    assert calculate_hurst_exponent(spread) == pytest.approx(expected)
+
+
+def test_ranking_twice_gives_the_same_scores():
+    pairs = [PairCandidate("A", "B", combined_score=0.5), PairCandidate("A", "C", combined_score=0.9)]
+    for _ in range(2):
+        ranked = PairSelector().rank_pairs(pairs)
+        assert [(c.symbol2, c.combined_score) for c in ranked] == [("C", 0.9), ("B", 0.5)]
+
+
+def test_unknown_selection_setting_is_refused():
+    with pytest.raises(ValueError, match="cointegration_pvalue"):
+        select_pairs_from_data(cointegrated(), {"cointegration_pvalue": 0.01}, progress=False)
+
+
 def test_numba_hurst_separates_walk_from_mean_reversion():
     noise = np.random.default_rng(0).normal(size=5000)
     assert calculate_hurst_exponent(np.cumsum(noise)) == pytest.approx(0.5, abs=0.05)
@@ -98,7 +159,7 @@ def scored(values, maximize, monkeypatch):
                                     objective_func=lambda m: m.sharpe_ratio, maximize=maximize)
     scores = iter(values)
     monkeypatch.setattr(BacktestRunner, "run_backtest", lambda self, data, progress: {
-        "metrics": PerformanceMetrics(sharpe_ratio=next(scores))})
+        "metrics": PerformanceMetrics(sharpe_ratio=next(scores), total_trades=1)})
     return optimizer.optimize({}, progress=False)
 
 
@@ -109,6 +170,30 @@ def test_undefined_scores_never_win_and_best_comes_first(maximize, best, monkeyp
     assert result.to_dataframe()["score"].iloc[0] == best
 
 
+def test_config_name_of_grid_search_is_accepted(monkeypatch):
+    monkeypatch.setattr(BacktestRunner, "run_backtest", lambda self, data, progress: {
+        "metrics": PerformanceMetrics(sharpe_ratio=1.0, total_trades=1)})
+    assert optimize_strategy({}, {"entry_zscore": (1, 2)}, method="grid_search").best_score == 1.0
+
+
+def test_parameters_that_never_trade_are_not_best(monkeypatch, caplog):
+    results = iter([PerformanceMetrics(sharpe_ratio=-2.0, total_trades=3), PerformanceMetrics()])
+    monkeypatch.setattr(BacktestRunner, "run_backtest", lambda self, data, progress: {"metrics": next(results)})
+    grid = GridSearchOptimizer({"entry_zscore": (1, 2)}, {"entry_zscore": 2})
+    assert grid.optimize({}, progress=False).best_params == {"entry_zscore": 1}
+
+    results = iter([PerformanceMetrics(), PerformanceMetrics()])
+    assert grid.optimize({}, progress=False).best_params is None
+    assert "best_params is None" in caplog.text
+
+
+def test_sensitivity_does_not_score_runs_without_trades(monkeypatch):
+    results = iter([PerformanceMetrics(sharpe_ratio=-1.0, total_trades=2), PerformanceMetrics()])
+    monkeypatch.setattr(BacktestRunner, "run_backtest", lambda self, data, progress: {"metrics": next(results)})
+    result = SensitivityAnalyzer({"entry_zscore": 1.0}).analyze_parameter({}, "entry_zscore", [1.0, 2.0], progress=False)
+    assert result.scores[0] == -1.0 and np.isnan(result.scores[1])
+
+
 def test_robust_parameter_is_not_the_nan_one():
     analyzer = SensitivityAnalyzer({"a": 1.0})
     analyzer.results["a"] = SensitivityResult("a", [1, 2, 3], [1.0, np.nan, 1.1], [], 1.05, 0.05, 0.1, 0.05)
@@ -117,12 +202,38 @@ def test_robust_parameter_is_not_the_nan_one():
 
 # --- cache -----------------------------------------------------------------
 
-def test_range_ending_in_the_future_is_not_cached(downloader, tmp_path):  # noqa: F811
+def test_range_until_now_is_cached_until_the_next_bar_closes(downloader, tmp_path, monkeypatch):  # noqa: F811
+    class Counting(FakeFutures):
+        calls = 0
+
+        def futures_klines(self, **kwargs):
+            self.calls += 1
+            return super().futures_klines(**kwargs)
+
+    client, clock = Counting(), [datetime(2024, 3, 1, 10, 5, tzinfo=timezone.utc).timestamp()]
+    monkeypatch.setattr("quantbox.data.downloader.time.time", lambda: clock[0])
+    d = downloader(client, DataCache(str(tmp_path / "c")))
+
+    def last_bar(ahead_hours):
+        now = datetime.fromtimestamp(clock[0], tz=timezone.utc)
+        df = d.download_klines("AAA", "1h", datetime(2024, 3, 1, 3, 30), now + timedelta(hours=ahead_hours))
+        assert df.index[0] == pd.Timestamp("2024-03-01 04:00")
+        return df.index[-1].hour, client.calls
+
+    assert last_bar(0) == (9, 1)  # the 10:00 bar is not finished
+    clock[0] += 60
+    assert last_bar(0) == last_bar(9) == (9, 1)
+    clock[0] += 3600
+    assert last_bar(9) == (10, 2)
+
+
+def test_bar_that_closed_just_now_is_not_cached(downloader, tmp_path, monkeypatch):  # noqa: F811
+    now = datetime(2024, 3, 1, 10, 0, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr("quantbox.data.downloader.time.time", now.timestamp)
     cache = DataCache(str(tmp_path / "c"))
-    now = datetime.now(timezone.utc)
-    start, end = now - timedelta(hours=5), now + timedelta(hours=9)
-    assert downloader(FakeFutures(), cache).download_klines("AAA", "1h", start, end) is not None
-    assert cache.get("AAA", "1h", start, end) is None
+    df = downloader(FakeFutures(), cache).download_klines("AAA", "1h", now - timedelta(hours=5), now)
+    assert df.index[-1].hour == 9
+    assert not list((tmp_path / "c").glob("*.pkl*"))
 
 
 def test_two_caches_on_one_folder_keep_each_others_index(tmp_path):

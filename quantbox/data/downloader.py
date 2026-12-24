@@ -151,9 +151,16 @@ class DataDownloader:
         Returns:
             DataFrame with OHLCV data indexed by naive UTC open time
         """
-        # Bars after now are still missing: such a range must not be cached as complete
-        if self._datetime_to_ms(end) > time.time() * 1000:
-            use_cache = False
+        # Open times of the first and last finished bar in the range. The cache is
+        # keyed by them, so it holds complete ranges only, and asking again for
+        # data "until now" is a hit until the next bar closes.
+        interval_ms = self._interval_to_ms(interval)
+        start_ms = -(-self._datetime_to_ms(start) // interval_ms) * interval_ms
+        last_finished = (int(time.time() * 1000) // interval_ms - 1) * interval_ms
+        end_ms = min(self._datetime_to_ms(end) // interval_ms * interval_ms, last_finished)
+        start, end = (
+            datetime.fromtimestamp(ms / 1000, tz=timezone.utc) for ms in (start_ms, end_ms)
+        )
         
         # Try cache first
         if use_cache and self.cache:
@@ -162,14 +169,10 @@ class DataDownloader:
                 return cached
         
         # Download in batches
-        start_ms = self._datetime_to_ms(start)
-        end_ms = self._datetime_to_ms(end)
-        interval_ms = self._interval_to_ms(interval)
-        
         all_klines = []
         current_ms = start_ms
         
-        while current_ms < end_ms:
+        while current_ms <= end_ms:
             batch_end = min(current_ms + self.batch_limit * interval_ms, end_ms)
             klines = self._request_klines(symbol, interval, current_ms, batch_end)
             
@@ -177,11 +180,7 @@ class DataDownloader:
                 all_klines.extend(klines)
                 current_ms = klines[-1][6] + 1  # Close time + 1ms
             else:
-                current_ms = batch_end  # not listed yet: later batches may have data
-        
-        # The bar still being built changes until it closes
-        now_ms = int(time.time() * 1000)
-        all_klines = [k for k in all_klines if k[6] < now_ms]
+                current_ms = batch_end + interval_ms  # not listed yet: later batches may have data
         
         if not all_klines:
             logger.warning(f"No data downloaded for {symbol}")
@@ -197,8 +196,10 @@ class DataDownloader:
         # Remove duplicates
         df = df[~df.index.duplicated(keep='first')]
         
-        # Cache result
-        if use_cache and self.cache:
+        # Cache result, unless the last bar closed only just now: with a clock
+        # that is a little ahead it may still be changing
+        settled = time.time() * 1000 - (end_ms + interval_ms) >= 60_000
+        if use_cache and self.cache and settled:
             self.cache.put(symbol, interval, start, end, df)
         
         logger.info(f"Downloaded {len(df)} bars for {symbol}")

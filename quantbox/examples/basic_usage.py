@@ -160,6 +160,10 @@ def example_optimization():
     logger.info("Running optimization...")
     result = optimizer.optimize(data)
     
+    if result.best_params is None:
+        logger.info("No parameter set reached the minimum number of trades")
+        return result
+    
     logger.info("\nBest Parameters:")
     for k, v in result.best_params.items():
         logger.info(f"  {k}: {v:.4f}")
