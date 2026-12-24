@@ -36,7 +36,7 @@ Pair filter (synthetic data):
   CCCUSDT/DDDUSDT: passed=False score=0.26
 
 Backtest (synthetic data, fees + slippage included):
-Return: 0.20% | Sharpe: 3.67 | Max DD: 0.01% | Win Rate: 100.0% | Trades: 1
+Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 ```
 
 합성 데이터 결과([offline_demo.py](quantbox/examples/offline_demo.py))이므로 엔진이 정상 동작한다는 확인일 뿐, 전략 수익성을 뜻하지 않습니다. `synthetic_market()`을 `DataDownloader`의 바이낸스 데이터로 바꾸는 방법은 [basic_usage.py](quantbox/examples/basic_usage.py)에서 확인할 수 있습니다. 실거래(`TradingMode.LIVE`)에서는 `.env.example`을 `.env`로 복사한 뒤 `BINANCE_API_KEY`와 `BINANCE_API_SECRET`을 설정합니다. 이 레포는 PyPI에 배포하지 않으므로 위 명령으로 소스에서 설치합니다.

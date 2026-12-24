@@ -210,7 +210,7 @@ class DataPreprocessor:
         Calculate mean-reversion half-life using AR(1) model.
         
         Half-life = -ln(2) / ln(1 + lambda)
-        where lambda is the AR(1) coefficient
+        where 1 + lambda is the AR(1) coefficient
         """
         spread_lag = spread.shift(1)
         spread_ret = spread - spread_lag
@@ -229,8 +229,10 @@ class DataPreprocessor:
             if lambda_param >= 0:
                 return np.inf  # Not mean-reverting
             
-            half_life = -np.log(2) / np.log(1 + lambda_param)
-            return max(0, half_life)
+            if lambda_param <= -1:
+                return 0.0  # reverts within one bar
+            
+            return -np.log(2) / np.log(1 + lambda_param)
             
         except Exception as e:
             logger.warning(f"Error calculating half-life: {e}")

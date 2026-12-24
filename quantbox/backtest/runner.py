@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from tqdm import tqdm
 
 from quantbox.core.config import Config
-from quantbox.core.timeline import build_timeline, infer_periods_per_year
+from quantbox.core.timeline import build_timeline, drop_bad_bars, infer_periods_per_year
 from quantbox.core.events import SignalType, SignalEvent, EXIT_SIGNALS
 from quantbox.strategy.pair_strategy import PairTradingStrategy
 from quantbox.strategy.filters import create_default_pipeline
@@ -146,6 +146,7 @@ class BacktestRunner:
         if pair_selector is None:
             pair_selector = self._default_selector()
         
+        data = drop_bad_bars(data)
         timestamps = build_timeline(data)
         self._periods_per_year = infer_periods_per_year(timestamps)
         

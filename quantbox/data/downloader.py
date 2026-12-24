@@ -151,6 +151,10 @@ class DataDownloader:
         Returns:
             DataFrame with OHLCV data indexed by naive UTC open time
         """
+        # Bars after now are still missing: such a range must not be cached as complete
+        if self._datetime_to_ms(end) > time.time() * 1000:
+            use_cache = False
+        
         # Try cache first
         if use_cache and self.cache:
             cached = self.cache.get(symbol, interval, start, end)

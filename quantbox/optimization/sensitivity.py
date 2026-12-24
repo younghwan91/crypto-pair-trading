@@ -170,7 +170,7 @@ class SensitivityAnalyzer:
         for param_name, result in self.results.items():
             if result.sensitivity_index < sensitivity_threshold:
                 # Use value with best score
-                best_idx = np.argmax(result.scores)
+                best_idx = np.nanargmax(result.scores)
                 robust[param_name] = result.values[best_idx]
         return robust
     
@@ -324,7 +324,7 @@ class SensitivityAnalyzer:
                    'k*', markersize=15, label='Baseline')
         
         # Mark best
-        best_idx = np.unravel_index(np.argmax(scores), scores.shape)
+        best_idx = np.unravel_index(np.nanargmax(scores), scores.shape)
         ax.plot(values2[best_idx[1]], values1[best_idx[0]], 
                'r*', markersize=15, label='Best')
         

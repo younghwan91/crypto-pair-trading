@@ -34,14 +34,15 @@ class OptimizationResult:
     method: str
     num_evaluations: int
     convergence_history: List[float] = None
+    maximize: bool = True
     
     def to_dataframe(self) -> pd.DataFrame:
-        """Convert results to DataFrame."""
+        """Convert results to DataFrame, best score first."""
         data = []
         for params, score in zip(self.all_params, self.all_scores):
             row = {**params, 'score': score}
             data.append(row)
-        return pd.DataFrame(data).sort_values('score', ascending=False)
+        return pd.DataFrame(data).sort_values('score', ascending=not self.maximize)
 
 
 class ParameterOptimizer(ABC):
@@ -103,8 +104,8 @@ class ParameterOptimizer(ABC):
         metrics = results.get('metrics', PerformanceMetrics())
         score = self.objective_func(metrics)
         
-        # Handle NaN scores
-        if np.isnan(score):
+        # NaN and infinite ratios (profit factor without a loss) are undefined, not best
+        if not np.isfinite(score):
             score = float('-inf') if self.maximize else float('inf')
         
         return score, metrics
@@ -187,6 +188,7 @@ class GridSearchOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='grid_search',
+            maximize=self.maximize,
             num_evaluations=total
         )
 
@@ -242,6 +244,7 @@ class RandomSearchOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='random_search',
+            maximize=self.maximize,
             num_evaluations=self.n_iterations
         )
 
@@ -348,6 +351,7 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='differential_evolution',
+            maximize=self.maximize,
             num_evaluations=len(self.all_scores),
             convergence_history=self.convergence_history
         )
@@ -471,6 +475,7 @@ class BayesianOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='bayesian_optimization',
+            maximize=self.maximize,
             num_evaluations=len(self.all_scores)
         )
     

@@ -136,8 +136,10 @@ class DiskCache:
     def _save_index(self):
         """Save cache index to disk."""
         try:
-            with open(self.index_file, 'w') as f:
+            partial = self.index_file.with_name(f"{self.index_file.name}.{os.getpid()}.tmp")
+            with open(partial, 'w') as f:
                 json.dump(self._index, f, indent=2, default=str)
+            os.replace(partial, self.index_file)
         except Exception as e:
             logger.error(f"Failed to save cache index: {e}")
     
@@ -195,7 +197,8 @@ class DiskCache:
                     pickle.dump(entry, f)
             os.replace(partial, filepath)
             
-            # Update index
+            # Update index, keeping what other processes added
+            self._index = self._load_index()
             self._index[entry.key] = {
                 'filepath': str(filepath),
                 'created_at': entry.created_at.isoformat(),
@@ -215,6 +218,7 @@ class DiskCache:
         try:
             if filepath.exists():
                 filepath.unlink()
+            self._index = self._load_index()
             if key in self._index:
                 del self._index[key]
                 self._save_index()
@@ -233,12 +237,14 @@ class DiskCache:
     
     def keys(self) -> List[str]:
         """Keys recorded in the index."""
+        self._index = self._load_index()
         return list(self._index)
     
     def cleanup_expired(self):
         """Remove expired entries."""
         now = datetime.now(timezone.utc)
         expired_keys = []
+        self._index = self._load_index()
         
         for key, info in self._index.items():
             expires_at = info.get('expires_at')
