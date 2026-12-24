@@ -72,6 +72,7 @@ class ParameterOptimizer(ABC):
         self.best_params: Dict = None
         self.best_score: float = float('-inf') if self.maximize else float('inf')
         self.best_metrics: PerformanceMetrics = None
+        self._selections: Dict = {}  # valid for the data of one run
     
     @abstractmethod
     def optimize(
@@ -95,7 +96,7 @@ class ParameterOptimizer(ABC):
         
         # Create config from params
         config = BacktestConfig(**params)
-        runner = BacktestRunner(config)
+        runner = BacktestRunner(config, self._selections)
         
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -104,11 +105,16 @@ class ParameterOptimizer(ABC):
         metrics = results.get('metrics', PerformanceMetrics())
         score = self.objective_func(metrics)
         
-        # NaN and infinite ratios (profit factor without a loss) are undefined, not best
-        if not np.isfinite(score):
+        # NaN and infinite ratios (profit factor without a loss) are undefined, not
+        # best; so is a run without trades, whose 0.0 would beat every loss
+        if metrics.total_trades == 0 or not np.isfinite(score):
             score = float('-inf') if self.maximize else float('inf')
         
         return score, metrics
+    
+    def _warn_if_nothing_scored(self):
+        if self.best_params is None:
+            logger.warning("No parameter set made a trade with a defined score: best_params is None")
     
     def _update_best(
         self,
@@ -181,6 +187,7 @@ class GridSearchOptimizer(ParameterOptimizer):
             score, metrics = self._evaluate(params, data)
             self._update_best(params, score, metrics)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -237,6 +244,7 @@ class RandomSearchOptimizer(ParameterOptimizer):
             score, metrics = self._evaluate(params, data)
             self._update_best(params, score, metrics)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -344,6 +352,7 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
             # Track convergence
             self.convergence_history.append(self.best_score)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -469,6 +478,7 @@ class BayesianOptimizer(ParameterOptimizer):
             self.X_observed.append(x_next)
             self.y_observed.append(score if self.maximize else -score)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -527,7 +537,7 @@ def optimize_strategy(
     Args:
         data: Historical data
         param_bounds: Parameter bounds
-        method: 'grid', 'random', 'de', or 'bayesian'
+        method: 'grid_search', 'random', 'differential_evolution' or 'bayesian'
         objective: 'sharpe', 'calmar', 'return', or 'sortino'
         
     Returns:
@@ -546,7 +556,7 @@ def optimize_strategy(
         raise ValueError(f"Unknown objective: {objective}")
     
     # Create optimizer
-    if method == 'grid':
+    if method in ['grid', 'grid_search']:
         optimizer = GridSearchOptimizer(param_bounds, objective_func=obj_func, **kwargs)
     elif method == 'random':
         optimizer = RandomSearchOptimizer(param_bounds, objective_func=obj_func, **kwargs)

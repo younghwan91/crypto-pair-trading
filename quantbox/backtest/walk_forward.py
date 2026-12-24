@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from quantbox.backtest.runner import BacktestRunner, BacktestConfig
 from quantbox.backtest.metrics import PerformanceMetrics, calculate_metrics
-from quantbox.core.timeline import build_timeline
+from quantbox.core.timeline import build_timeline, drop_bad_bars
 
 
 logger = logging.getLogger('WalkForward')
@@ -83,6 +83,13 @@ class WalkForwardAnalysis:
         self.windows = []
         
         # Generate windows
+        data = drop_bad_bars(data)
+        trading = param_ranges.get('trading_periods', (BacktestConfig().trading_periods,))[0]
+        if optimization_func is None and self.test_periods < trading:
+            raise ValueError(
+                f"test_periods ({self.test_periods}) is shorter than trading_periods "
+                f"({trading}): no test bar would ever be traded"
+            )
         windows = self._generate_windows(data)
         logger.info(f"Generated {len(windows)} walk-forward windows")
         
@@ -163,6 +170,14 @@ class WalkForwardAnalysis:
             )
             return None
         
+        trading = BacktestConfig(**best_params).trading_periods
+        if trading > self.test_periods:
+            logger.warning(
+                f"Window {window_id} skipped: the best trading_periods ({trading}) "
+                f"does not fit into {self.test_periods} test bars"
+            )
+            return None
+        
         # The first test bars need a formation period: take it from the end of
         # the training data. Trading itself still starts at test_start.
         timeline = build_timeline(data)
@@ -211,12 +226,13 @@ class WalkForwardAnalysis:
         ]
         
         from itertools import product
+        selections = {}
         for values in product(*param_values):
             params = dict(zip(param_names, values))
             
             # Run backtest
             config = BacktestConfig(**params)
-            runner = BacktestRunner(config)
+            runner = BacktestRunner(config, selections)
             results = runner.run_backtest(train_data, progress=False)
             
             metrics = results.get('metrics', PerformanceMetrics())
@@ -268,7 +284,7 @@ class WalkForwardAnalysis:
             'min_efficiency': min(efficiencies) if efficiencies else 0,
             'max_efficiency': max(efficiencies) if efficiencies else 0,
             'positive_windows': sum(1 for r in test_returns if r > 0),
-            'negative_windows': sum(1 for r in test_returns if r <= 0),
+            'negative_windows': sum(1 for r in test_returns if r < 0),
         }
         
         # Window details

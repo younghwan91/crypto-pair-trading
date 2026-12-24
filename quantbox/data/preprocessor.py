@@ -292,7 +292,7 @@ class DataPreprocessor:
         H = 0.5: Random walk
         H > 0.5: Trending
         """
-        lags = range(2, min(max_lag, len(series) // 2))
+        lags = range(2, max(4, min(max_lag, len(series) // 4)))  # as in HurstFilter
         
         tau = [
             np.std(np.subtract(series[lag:].values, series[:-lag].values))

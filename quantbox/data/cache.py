@@ -190,7 +190,7 @@ class DiskCache:
         try:
             # Replace in one step so an interrupted write leaves no broken file
             if self.compress:
-                with gzip.open(partial, 'wb') as f:
+                with gzip.open(partial, 'wb', compresslevel=1) as f:  # level 9 is ~20x slower, 14% smaller
                     pickle.dump(entry, f)
             else:
                 with open(partial, 'wb') as f:

@@ -172,7 +172,7 @@ def _render_backtest_tab(results: Dict = None):
                 cards['max_dd']['label'],
                 cards['max_dd']['value'],
                 delta=f"{cards['max_dd']['delta']:.1f}%",
-                delta_color="inverse"
+                delta_color="normal"  # the delta is negative: red
             )
         
         with col4:
@@ -202,7 +202,7 @@ def _render_backtest_tab(results: Dict = None):
         st.subheader("💰 Equity Curve")
         if not equity_curve.empty:
             fig = plot_equity_curve(equity_curve)
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
         else:
             st.warning("No equity curve data available")
     
@@ -210,17 +210,17 @@ def _render_backtest_tab(results: Dict = None):
         st.subheader("📉 Drawdown")
         if not equity_curve.empty:
             fig = plot_drawdown(equity_curve)
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
     
     # Trade analysis
     st.subheader("🔄 Trade Analysis")
     if not trades.empty:
         fig = plot_trades(trades)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
         
         # Trade table
         with st.expander("📋 Trade Details"):
-            st.dataframe(trades, use_container_width=True)
+            st.dataframe(trades, width="stretch")
     else:
         st.warning("No trade data available")
 
@@ -252,19 +252,20 @@ def _render_analysis_tab(results: Dict = None, data: Dict = None):
     if not closes.empty:
         corr_matrix = closes.pct_change().corr()
         fig = plot_pair_correlation_matrix(corr_matrix)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     
     # Pair performance
     if results and 'pair_performance' in results:
         st.subheader("👥 Pair Performance")
         pair_perf = results['pair_performance']
-        st.dataframe(pair_perf, use_container_width=True)
+        st.dataframe(pair_perf, width="stretch")
 
 
 # CLI entry point
 def main():
     """Start a Streamlit server that shows this dashboard."""
     import argparse
+    import os
     import subprocess
     import sys
     
@@ -280,6 +281,8 @@ def main():
         "--server.port", str(args.port), "--server.address", args.host
     ]
     if args.results:
+        if not os.path.isfile(args.results):
+            parser.error(f"no such file: {args.results}")
         command += ["--", args.results]
     raise SystemExit(subprocess.run(command).returncode)
 

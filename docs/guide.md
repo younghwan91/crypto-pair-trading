@@ -191,6 +191,23 @@ for timestamp in a.index[240:300]:
         print(timestamp, signal["type"].value, f"z={signal['z_score']:.2f}")
 ```
 
+The same function drives `TradingEngine` in every mode. It gets each bar and must hand its signals to the engine; returning them does nothing:
+
+```python
+from quantbox import Config, TradingEngine
+
+pair = PairTradingStrategy(config={"entry_zscore": 2.0, "exit_zscore": 0.5})
+pair.initialize_pair("AAAUSDT", "BBBUSDT", a.iloc[:240], b.iloc[:240])
+
+def strategy_func(engine, timestamp, bars):  # also for run_live
+    for s in pair.on_bar(timestamp, bars):
+        engine.generate_signal(s["symbol1"], s["symbol2"], s["type"], s["z_score"], s["hedge_ratio"])
+
+engine = TradingEngine(Config())
+engine_results = engine.run_backtest({s: df.iloc[240:] for s, df in data.items()}, strategy_func, progress=False)
+print(engine_results["metrics"]["total_trades"])
+```
+
 | Condition | Signal | Action |
 |---|---|---|
 | `z >= entry_zscore` | `SHORT` | Short spread (sell A, buy B) |
@@ -220,6 +237,8 @@ if wfa_results:  # empty when no parameters reach min_trades in training
     print(wfa_results["summary"])
 ```
 
+Data is a dict of symbol to DataFrame. The index holds the bar times (`pd.DatetimeIndex`, naive means UTC) and `Close` is required; absent `Open`, `High` and `Low` equal it.
+
 Each window selects pairs on `formation_periods` bars, then trades them for `trading_periods` bars. Of the pairs that pass the filters, only those whose |z| on the last formation bar is between `entry_zscore` and 5 are traded. Whatever is open on the last bar of the window is closed (`end_of_window`), so `max_holding_periods` only matters when it is shorter than `trading_periods`. Without a `pair_selector`, the default filters are used with `min_correlation` and `max_cointegration_pvalue`. The capital of a pair is split over both legs, and fees and slippage are charged on entry and exit. Orders fill at the close of the bar that produced the signal. Ratios are annualized from the bar spacing.
 
 **Key Performance Metrics**: `total_return_pct`, `annualized_return`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `win_rate`, `profit_factor`.
@@ -236,7 +255,7 @@ grid = GridSearchOptimizer(
     param_bounds={"entry_zscore": (1.0, 2.0), "exit_zscore": (0.25, 0.75)},
     param_steps={"entry_zscore": 2, "exit_zscore": 2},
 ).optimize(data, progress=False)
-print(grid.best_params, grid.best_score)
+print(grid.best_params, grid.best_score)  # None if no set of parameters trades
 
 de = DifferentialEvolutionOptimizer(
     param_bounds={"entry_zscore": (1.0, 2.5)}, population_size=4, max_iterations=1, seed=0

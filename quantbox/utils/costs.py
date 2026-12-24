@@ -25,7 +25,7 @@ class TransactionCosts:
     
     # Commission structure
     maker_fee: float = 0.0002  # 0.02% maker fee (limit orders)
-    taker_fee: float = 0.0004  # 0.04% taker fee (market orders)
+    taker_fee: float = 0.0005  # 0.05% taker fee (market orders)
     
     # Slippage parameters
     slippage_model: SlippageModel = SlippageModel.VOLUME_IMPACT
@@ -218,11 +218,11 @@ def create_binance_futures_costs() -> TransactionCosts:
     
     Default fees (without VIP discount):
     - Maker: 0.02%
-    - Taker: 0.04%
+    - Taker: 0.05%
     """
     return TransactionCosts(
         maker_fee=0.0002,
-        taker_fee=0.0004,
+        taker_fee=0.0005,
         slippage_model=SlippageModel.VOLUME_IMPACT,
         impact_coefficient=0.1,
         funding_rate_8h=0.0001

@@ -1432,6 +1432,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "matplotlib" },
     { name = "numba" },
+    { name = "numpy" },
     { name = "pandas" },
     { name = "python-binance" },
     { name = "scipy" },
@@ -1452,6 +1453,7 @@ dev = [
 requires-dist = [
     { name = "matplotlib", specifier = ">=3.10.6" },
     { name = "numba", specifier = ">=0.62.0" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", specifier = ">=2.3.2" },
     { name = "python-binance", specifier = ">=1.0.29" },
     { name = "scipy", specifier = ">=1.16.0" },
@@ -1462,7 +1464,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dashboard = [
     { name = "plotly", specifier = ">=6" },
-    { name = "streamlit", specifier = ">=1.40" },
+    { name = "streamlit", specifier = ">=1.69" },
 ]
 dev = [{ name = "pytest", specifier = ">=8" }]
 

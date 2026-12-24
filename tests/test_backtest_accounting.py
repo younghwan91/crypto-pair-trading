@@ -14,7 +14,7 @@ from quantbox.core.timeline import build_timeline, infer_periods_per_year
 from quantbox.examples.offline_demo import synthetic_market
 from quantbox.optimization.optimizer import GridSearchOptimizer
 from quantbox.strategy.filters import HurstFilter
-from quantbox.strategy.pair_selector import PairCandidate
+from quantbox.strategy.pair_selector import PairCandidate, PairSelector
 from quantbox.strategy.pair_strategy import PairTradingStrategy
 from quantbox.utils.costs import create_binance_futures_costs
 
@@ -308,3 +308,49 @@ def test_roundtrip_cost_includes_funding():
     held = costs.estimate_roundtrip_cost(100.0, 1.0, expected_holding_8h=3)
     not_held = costs.estimate_roundtrip_cost(100.0, 1.0, expected_holding_8h=0)
     assert held - not_held == pytest.approx(100.0 * costs.funding_rate_8h * 3)
+
+
+def test_shared_selection_gives_the_same_results(monkeypatch):
+    data = {s: df for s, df in synthetic_market(600).items() if s in ("AAAUSDT", "BBBUSDT")}
+    calls = []
+    select = PairSelector.select_pairs
+    monkeypatch.setattr(PairSelector, "select_pairs", lambda self, *a, **k: calls.append(1) or select(self, *a, **k))
+    cache = {}
+    for entry in (0.5, 1.0):
+        config = dict(formation_periods=240, trading_periods=48, entry_zscore=entry, exit_zscore=0.1)
+        plain = BacktestRunner(BacktestConfig(**config)).run_backtest(data, progress=False)
+        before = len(calls)
+        shared = BacktestRunner(BacktestConfig(**config), cache).run_backtest(data, progress=False)
+        assert len(calls) - before == (len(cache) if entry == 0.5 else 0)
+        pd.testing.assert_frame_equal(plain["equity_curve"], shared["equity_curve"])
+        pd.testing.assert_frame_equal(plain["trades"], shared["trades"])
+    # Another limit is another selection
+    BacktestRunner(BacktestConfig(formation_periods=240, trading_periods=48, min_correlation=0.6),
+                   cache).run_backtest(data, progress=False)
+    assert len({key[2] for key in cache}) == 2
+
+
+def test_repeated_bars_are_used_once():
+    data = flat("AB")
+    data["A"] = pd.concat([data["A"], data["A"].iloc[[22]]]).sort_index()
+    assert len(run(data, {0: sig(OPEN), 5: sig(CLOSE)})["trades"]) == 1
+
+
+def test_walk_forward_refuses_test_windows_too_short_to_trade():
+    with pytest.raises(ValueError, match="test_periods"):
+        WalkForwardAnalysis(train_periods=20, test_periods=20).run(flat("AB"), {}, progress=False)
+
+
+def test_walk_forward_accepts_shorter_trading_periods_from_a_custom_optimizer(monkeypatch):
+    monkeypatch.setattr(BacktestRunner, "_default_selector", lambda self: StubSelector("AB"))
+    wfa = WalkForwardAnalysis(train_periods=30, test_periods=10)
+    for trading, windows in ((10, 1), (11, 0)):
+        params = {"formation_periods": 20, "trading_periods": trading}
+        results = wfa.run(flat("AB", bars=40), {}, optimization_func=lambda *a: (params, None), progress=False)
+        assert len(results.get("raw_windows", [])) == windows
+
+
+def test_runner_refuses_the_other_backtest_config():
+    from quantbox.core.config import BacktestConfig as CoreConfig
+    with pytest.raises(TypeError):
+        BacktestRunner(CoreConfig())
