@@ -78,7 +78,7 @@ class MemoryCache:
         """Put entry in cache."""
         with self._lock:
             # Evict if at capacity
-            while len(self._cache) >= self.max_size:
+            while entry.key not in self._cache and len(self._cache) >= self.max_size:
                 oldest_key = self._access_order.pop(0)
                 del self._cache[oldest_key]
             
@@ -99,6 +99,11 @@ class MemoryCache:
         with self._lock:
             self._cache.clear()
             self._access_order.clear()
+    
+    def keys(self) -> List[str]:
+        """Keys currently held."""
+        with self._lock:
+            return list(self._cache)
     
     @property
     def size(self) -> int:
@@ -166,6 +171,10 @@ class DiskCache:
             else:
                 with open(filepath, 'rb') as f:
                     entry = pickle.load(f)
+            # The index can miss entries written by another process
+            if entry.is_expired:
+                self.remove(key)
+                return None
             return entry
         except Exception as e:
             logger.error(f"Failed to load cache entry {key}: {e}")
@@ -174,14 +183,17 @@ class DiskCache:
     def put(self, entry: CacheEntry):
         """Put entry in disk cache."""
         filepath = self._get_filepath(entry.key)
+        partial = filepath.with_name(f"{filepath.name}.{os.getpid()}.tmp")
         
         try:
+            # Replace in one step so an interrupted write leaves no broken file
             if self.compress:
-                with gzip.open(filepath, 'wb') as f:
+                with gzip.open(partial, 'wb') as f:
                     pickle.dump(entry, f)
             else:
-                with open(filepath, 'wb') as f:
+                with open(partial, 'wb') as f:
                     pickle.dump(entry, f)
+            os.replace(partial, filepath)
             
             # Update index
             self._index[entry.key] = {
@@ -194,6 +206,7 @@ class DiskCache:
             
         except Exception as e:
             logger.error(f"Failed to save cache entry {entry.key}: {e}")
+            partial.unlink(missing_ok=True)
     
     def remove(self, key: str):
         """Remove entry from disk cache."""
@@ -217,6 +230,10 @@ class DiskCache:
             self._save_index()
         except Exception as e:
             logger.error(f"Failed to clear disk cache: {e}")
+    
+    def keys(self) -> List[str]:
+        """Keys recorded in the index."""
+        return list(self._index)
     
     def cleanup_expired(self):
         """Remove expired entries."""
@@ -278,7 +295,10 @@ class DataCache:
         start: datetime,
         end: datetime
     ) -> str:
-        """Generate cache key for market data."""
+        """Generate cache key for market data. Naive datetimes are UTC."""
+        start, end = (
+            dt.astimezone(timezone.utc) if dt.tzinfo else dt for dt in (start, end)
+        )
         start_str = start.strftime("%Y%m%d_%H%M")
         end_str = end.strftime("%Y%m%d_%H%M")
         return f"{symbol}_{interval}_{start_str}_{end_str}"
@@ -309,7 +329,7 @@ class DataCache:
         if entry:
             self._stats['memory_hits'] += 1
             logger.debug(f"Memory cache hit: {key}")
-            return entry.data
+            return entry.data.copy()  # callers may modify their frame
         
         # Try disk cache
         entry = self.disk_cache.get(key)
@@ -318,7 +338,7 @@ class DataCache:
             # Promote to memory cache
             self.memory_cache.put(entry)
             logger.debug(f"Disk cache hit: {key}")
-            return entry.data
+            return entry.data.copy()
         
         self._stats['misses'] += 1
         logger.debug(f"Cache miss: {key}")
@@ -347,11 +367,11 @@ class DataCache:
             metadata: Additional metadata
         """
         key = self._generate_key(symbol, interval, start, end)
-        expiry = expiry_hours or self.default_expiry_hours
+        expiry = self.default_expiry_hours if expiry_hours is None else expiry_hours
         
         entry = CacheEntry(
             key=key,
-            data=data,
+            data=data.copy(),
             expires_at=datetime.now(timezone.utc) + timedelta(hours=expiry),
             metadata=metadata or {
                 'symbol': symbol,
@@ -448,17 +468,19 @@ class DataCache:
         """
         Invalidate cache entries.
         
-        If symbol and interval provided, invalidates specific entries.
-        Otherwise clears all cache.
+        Removes the entries matching the given symbol and/or interval.
+        Without arguments clears all cache.
         """
         if symbol is None and interval is None:
             self.memory_cache.clear()
             self.disk_cache.clear()
             logger.info("Cleared all cache")
         else:
-            # Would need to iterate through index to find matching entries
-            # For now, just clear all
-            self.memory_cache.clear()
+            for key in set(self.memory_cache.keys()) | set(self.disk_cache.keys()):
+                key_symbol, key_interval = key.rsplit('_', 5)[:2]
+                if symbol in (None, key_symbol) and interval in (None, key_interval):
+                    self.memory_cache.remove(key)
+                    self.disk_cache.remove(key)
             logger.info(f"Invalidated cache for {symbol or '*'}/{interval or '*'}")
     
     def cleanup(self):
