@@ -222,6 +222,11 @@ class Config:
     
     def _validate(self):
         """Validate configuration values."""
+        self.mode = TradingMode(self.mode)  # accepts "paper" too
+        if not isinstance(self.backtest, BacktestConfig):
+            raise TypeError("Config.backtest needs quantbox.core.config.BacktestConfig; "
+                            "quantbox.backtest.BacktestConfig goes to BacktestRunner")
+        
         if self.strategy.entry_zscore <= self.strategy.exit_zscore:
             raise ValueError("entry_zscore must be greater than exit_zscore")
         
@@ -248,6 +253,10 @@ class Config:
         """Load configuration from JSON file."""
         with open(filepath, 'r') as f:
             data = json.load(f)
+        
+        unknown = data.keys() - cls.__dataclass_fields__.keys()
+        if unknown:
+            raise ValueError(f"Unknown settings in {filepath}: {sorted(unknown)}")
         
         exchange = data.get('exchange', {})
         if exchange.get('api_key') or exchange.get('api_secret'):
