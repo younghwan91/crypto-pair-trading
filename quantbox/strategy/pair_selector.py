@@ -16,6 +16,7 @@ from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from quantbox.strategy.filters import FilterPipeline, create_default_pipeline, FilterResult
+from quantbox.core.timeline import drop_bad_bars
 from quantbox.data.preprocessor import DataPreprocessor, PairData
 
 
@@ -102,6 +103,7 @@ class PairSelector:
         Returns:
             List of PairCandidate sorted by score
         """
+        data = drop_bad_bars(data)
         symbols = list(data.keys())
         logger.info(f"Selecting pairs from {len(symbols)} symbols")
         
@@ -123,7 +125,8 @@ class PairSelector:
                     candidates.append(candidate)
         else:
             # Parallel processing
-            with ThreadPoolExecutor(max_workers=self.n_jobs) as executor:
+            workers = self.n_jobs if self.n_jobs > 0 else None  # -1: all CPUs
+            with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
                     executor.submit(
                         self._evaluate_pair, s1, s2, data, min_data_points
@@ -143,7 +146,9 @@ class PairSelector:
                         candidates.append(candidate)
         
         # Sort by score
-        candidates.sort(key=lambda x: x.combined_score, reverse=True)
+        # The pair key breaks ties, so threads finishing in another order do
+        # not change which pairs survive the cut
+        candidates.sort(key=lambda x: (-x.combined_score, x.pair_key))
         
         # Limit number of pairs
         selected = candidates[:self.max_pairs]
@@ -202,7 +207,6 @@ class PairSelector:
             
             if 'half_life' in results:
                 candidate.half_life = results['half_life'].metadata.get('half_life', 0)
-                candidate.hedge_ratio = results['half_life'].metadata.get('hedge_ratio', 1)
             
             if 'hurst' in results:
                 candidate.hurst = results['hurst'].metadata.get('hurst', 0.5)
@@ -211,6 +215,7 @@ class PairSelector:
             if passed:
                 log1 = np.log(close1)
                 log2 = np.log(close2)
+                candidate.hedge_ratio = np.polyfit(log2, log1, 1)[0]
                 spread = log1 - candidate.hedge_ratio * log2
                 candidate.spread_std = spread.std()
                 candidate.current_z_score = (spread.iloc[-1] - spread.mean()) / candidate.spread_std
@@ -218,7 +223,7 @@ class PairSelector:
             return candidate
             
         except Exception as e:
-            logger.debug(f"Error evaluating {symbol1}/{symbol2}: {e}")
+            logger.warning(f"Error evaluating {symbol1}/{symbol2}: {e}")
             return None
     
     def select_tradeable_pairs(

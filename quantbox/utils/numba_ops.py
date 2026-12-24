@@ -35,7 +35,9 @@ def calculate_rolling_zscore(
         window = spread[i - lookback + 1:i + 1]
         mean = np.mean(window)
         std = np.std(window)
-        if std > 1e-10:
+        if np.isnan(std):
+            zscore[i] = np.nan  # unknown, not "at the mean"
+        elif std > 1e-10:
             zscore[i] = (spread[i] - mean) / std
         else:
             zscore[i] = 0.0
@@ -121,13 +123,15 @@ def calculate_hurst_exponent(
     """
     Calculate Hurst exponent for mean-reversion detection.
     
+    The std of lagged differences grows as lag^H (as in HurstFilter).
+    
     H < 0.5: Mean-reverting (good for pair trading)
     H = 0.5: Random walk
     H > 0.5: Trending
     
     Args:
-        prices: Price series
-        max_lag: Maximum lag for R/S analysis
+        prices: Price or spread series (levels, not returns)
+        max_lag: Maximum lag
         
     Returns:
         Hurst exponent
@@ -136,46 +140,24 @@ def calculate_hurst_exponent(
     if n < 100:
         return 0.5  # Default to random walk
     
-    lags = np.arange(10, min(max_lag + 1, n // 2))
-    rs_values = np.empty(len(lags))
-    
+    lags = np.arange(2, max(4, min(max_lag + 1, n // 2)))
+    tau = np.empty(len(lags))
     for i, lag in enumerate(lags):
-        # Calculate R/S for this lag
-        subseries_count = n // lag
-        rs_sum = 0.0
-        
-        for j in range(subseries_count):
-            subseries = prices[j * lag:(j + 1) * lag]
-            
-            # Mean-adjusted series
-            mean_val = np.mean(subseries)
-            adjusted = subseries - mean_val
-            
-            # Cumulative deviation
-            cumdev = np.cumsum(adjusted)
-            
-            # Range
-            R = np.max(cumdev) - np.min(cumdev)
-            
-            # Standard deviation
-            S = np.std(subseries)
-            
-            if S > 1e-10:
-                rs_sum += R / S
-        
-        rs_values[i] = rs_sum / subseries_count
+        tau[i] = np.std(prices[lag:] - prices[:-lag])
+        if tau[i] < 1e-12:
+            return 0.5  # constant series
     
-    # Linear regression of log(R/S) vs log(lag)
+    # Linear regression of log(std) vs log(lag)
     log_lags = np.log(lags.astype(np.float64))
-    log_rs = np.log(rs_values)
+    log_tau = np.log(tau)
     
     mean_x = np.mean(log_lags)
-    mean_y = np.mean(log_rs)
+    mean_y = np.mean(log_tau)
     
     numerator = 0.0
     denominator = 0.0
     for i in range(len(log_lags)):
-        numerator += (log_lags[i] - mean_x) * (log_rs[i] - mean_y)
+        numerator += (log_lags[i] - mean_x) * (log_tau[i] - mean_y)
         denominator += (log_lags[i] - mean_x) ** 2
     
     if abs(denominator) < 1e-10:
@@ -349,7 +331,9 @@ def rolling_correlation(
             var_x += dx * dx
             var_y += dy * dy
         
-        if var_x > 1e-10 and var_y > 1e-10:
+        if np.isnan(cov):
+            corr[i] = np.nan
+        elif var_x > 1e-10 and var_y > 1e-10:
             corr[i] = cov / np.sqrt(var_x * var_y)
         else:
             corr[i] = 0.0

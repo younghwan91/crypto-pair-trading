@@ -233,7 +233,10 @@ class HalfLifeFilter(BaseFilter):
         if lambda_param >= 0:
             return np.inf
         
-        return -np.log(2) / lambda_param
+        if lambda_param <= -1:
+            return 0.0  # reverts within one bar
+        
+        return -np.log(2) / np.log(1 + lambda_param)
 
 
 class HedgeRatioFilter(BaseFilter):

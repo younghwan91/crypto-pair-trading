@@ -1,9 +1,31 @@
-"""Bar timestamps shared by the backtest runner, the engine and the metrics."""
+"""Checks and timestamps of market data, shared by selection, backtest and engine."""
 
+import logging
 from datetime import datetime
 from typing import Dict, List
 
+import numpy as np
 import pandas as pd
+
+
+logger = logging.getLogger('MarketData')
+
+
+def drop_bad_bars(data: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
+    """
+    Remove bars whose close is missing, infinite or not positive.
+    
+    One such bar turns the capital into NaN and fails every statistical test.
+    Without it the bar is a gap, which the backtest handles.
+    """
+    clean = {}
+    for symbol, df in data.items():
+        good = np.isfinite(df['Close']) & (df['Close'] > 0)
+        if not good.all():
+            logger.warning(f"{symbol}: ignoring {(~good).sum()} of {len(df)} bars without a valid close")
+            df = df[good]
+        clean[symbol] = df
+    return clean
 
 
 def build_timeline(data: Dict[str, pd.DataFrame]) -> List[datetime]:
