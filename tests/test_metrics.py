@@ -120,6 +120,20 @@ class TestCalculateMetrics:
         # Max drawdown should be reasonable for our test data
         assert metrics.max_drawdown < 100.0
     
+    def test_known_values(self):
+        equity = pd.DataFrame({'equity': [100.0, 110.0, 99.0, 108.9]})  # +10%, -10%, +10%
+        trades = [MockTradeRecord(pnl=p) for p in (30.0, -10.0, -5.0)]
+        metrics = calculate_metrics(equity, trades, initial_capital=100.0, periods_per_year=4)
+        
+        assert metrics.total_return_pct == pytest.approx(8.9)
+        assert metrics.annualized_return == pytest.approx(8.9)  # 4 bars = one year
+        assert metrics.max_drawdown == pytest.approx(10.0)
+        # mean 1/30, population std sqrt(8)/30, times sqrt(4)
+        assert metrics.sharpe_ratio == pytest.approx(2 / np.sqrt(8))
+        assert metrics.win_rate == pytest.approx(100 / 3)
+        assert metrics.profit_factor == pytest.approx(2.0)
+        assert metrics.max_consecutive_losses == 2
+    
     def test_win_loss_stats(self, sample_equity_curve, sample_trades):
         trades = [MockTradeRecord(pnl=t['pnl'], bars_held=t['duration']) for t in sample_trades]
         metrics = calculate_metrics(sample_equity_curve, trades, initial_capital=10000.0)

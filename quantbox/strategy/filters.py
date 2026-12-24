@@ -362,8 +362,8 @@ class VolumeFilter(BaseFilter):
         if volume1 is None or volume2 is None:
             return FilterResult(True, 0.5, "Volume data not provided")
         
-        avg_vol1 = volume1.mean()
-        avg_vol2 = volume2.mean()
+        avg_vol1 = self._daily_quote_volume(series1, volume1)
+        avg_vol2 = self._daily_quote_volume(series2, volume2)
         min_vol = min(avg_vol1, avg_vol2)
         
         passed = min_vol >= self.min_volume
@@ -380,6 +380,15 @@ class VolumeFilter(BaseFilter):
                    f"Volume {min_vol:,.0f} < {self.min_volume:,.0f}",
             metadata={'volume1': avg_vol1, 'volume2': avg_vol2}
         )
+    
+    @staticmethod
+    def _daily_quote_volume(price: pd.Series, volume: pd.Series) -> float:
+        """Average 24h volume in quote currency from per-bar base volume."""
+        per_bar = (price * volume).mean()
+        if not isinstance(price.index, pd.DatetimeIndex) or len(price) < 2:
+            return per_bar  # bar length unknown: take a bar as one day
+        bar = price.index.to_series().diff().median()
+        return per_bar * (pd.Timedelta(days=1) / bar)
 
 
 class StationarityFilter(BaseFilter):
@@ -483,11 +492,11 @@ class HurstFilter(BaseFilter):
             return FilterResult(False, 0.0, f"Calculation failed: {e}")
     
     def _calculate_hurst(self, ts: np.ndarray, max_lag: int = 100) -> float:
-        """Calculate Hurst exponent using R/S analysis."""
+        """Calculate Hurst exponent: the std of lagged differences grows as lag^H."""
         lags = range(2, min(max_lag, len(ts) // 4))
         tau = [np.std(np.subtract(ts[lag:], ts[:-lag])) for lag in lags]
         poly = np.polyfit(np.log(lags), np.log(tau), 1)
-        return poly[0] / 2.0
+        return poly[0]
 
 
 class FilterPipeline:
@@ -530,6 +539,7 @@ class FilterPipeline:
         self,
         series1: pd.Series,
         series2: pd.Series,
+        stop_on_failure: bool = False,
         **kwargs
     ) -> Tuple[bool, float, Dict[str, FilterResult]]:
         """
@@ -538,6 +548,8 @@ class FilterPipeline:
         Args:
             series1: First price series
             series2: Second price series
+            stop_on_failure: Skip the remaining filters once one fails. The
+                pass/fail result is the same; score and results are partial
             **kwargs: Additional parameters passed to filters
             
         Returns:
@@ -560,6 +572,9 @@ class FilterPipeline:
             
             total_score += result.score
             num_enabled += 1
+            
+            if stop_on_failure and not result.passed:
+                break
         
         # Average score
         combined_score = total_score / num_enabled if num_enabled > 0 else 0.0

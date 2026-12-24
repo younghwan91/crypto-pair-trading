@@ -179,6 +179,7 @@ class PairSelector:
             # Apply filters
             passed, score, results = self.pipeline.apply(
                 close1, close2,
+                stop_on_failure=True,  # only passing pairs are used
                 volume1=vol1,
                 volume2=vol2
             )

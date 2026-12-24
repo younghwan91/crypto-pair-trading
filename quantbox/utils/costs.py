@@ -141,7 +141,7 @@ class TransactionCosts:
             'slippage': slippage_cost,
             'funding': funding_cost,
             'total': total,
-            'total_bps': (total / notional) * 10000
+            'total_bps': (total / notional) * 10000 if notional > 0 else 0.0
         }
     
     def estimate_roundtrip_cost(
@@ -167,13 +167,13 @@ class TransactionCosts:
         """
         # Entry costs
         entry = self.calculate_total_cost(
-            entry_price, quantity, True, is_maker, volume
+            entry_price, quantity, True, is_maker, volume,
+            holding_periods=expected_holding_8h  # funding, paid while holding
         )
         
         # Exit costs (assume similar conditions)
         exit_cost = self.calculate_total_cost(
-            entry_price, quantity, False, is_maker, volume,
-            holding_periods=expected_holding_8h
+            entry_price, quantity, False, is_maker, volume
         )
         
         return entry['total'] + exit_cost['total']

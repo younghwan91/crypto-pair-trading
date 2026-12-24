@@ -18,6 +18,7 @@ from quantbox.core.events import (
     OrderEvent, FillEvent, OrderSide, SignalType, EXIT_SIGNALS, create_pair_orders
 )
 from quantbox.core.portfolio import Portfolio
+from quantbox.core.timeline import build_timeline
 from quantbox.core.execution import (
     ExecutionHandler, BacktestExecutionHandler, LiveExecutionHandler,
     OrderStateUnknown, create_execution_handler
@@ -414,9 +415,7 @@ class TradingEngine:
         self.is_running = True
         self.portfolio.reset()
         
-        # Get common timestamps
-        first_df = next(iter(data.values()))
-        timestamps = first_df.index.tolist()
+        timestamps = build_timeline(data)
         
         logger.info(f"Starting backtest with {len(timestamps)} bars")
         

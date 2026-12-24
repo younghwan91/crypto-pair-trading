@@ -110,5 +110,5 @@ def backtest_config():
         slippage=0.001,
         formation_periods=100,
         trading_periods=50,
-        window_shift=25
+        window_shift=50
     )
