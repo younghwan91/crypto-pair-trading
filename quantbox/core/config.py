@@ -142,14 +142,12 @@ class StrategyConfig:
 
 @dataclass
 class RiskConfig:
-    """Risk management configuration."""
+    """Limits and costs applied by TradingEngine. It has no automatic stop: exits come from the strategy."""
     max_position_size: float = 0.1  # 10% of portfolio
     max_drawdown: float = 0.2  # 20% max drawdown
     leverage: int = 1
     trading_fee: float = 0.0005  # 0.05%
     slippage: float = 0.001  # 0.1%
-    stop_loss_pct: float = 0.05  # 5%
-    take_profit_pct: float = 0.10  # 10%
 
 
 @dataclass
@@ -189,6 +187,11 @@ class OptimizationConfig:
 class Config:
     """
     Master configuration class that aggregates all config components.
+    
+    TradingEngine reads mode, exchange, risk, backtest.initial_capital and
+    data.quote_currency. The other fields are storage for your own scripts:
+    pass them on yourself, e.g. to PairTradingStrategy or DataCache.
+    BacktestRunner has its own quantbox.backtest.BacktestConfig.
     
     Usage:
         config = Config.from_file("config.json")
@@ -252,6 +255,10 @@ class Config:
                 "API credentials do not belong in a config file; "
                 "set BINANCE_API_KEY / BINANCE_API_SECRET (see .env.example)."
             )
+        
+        # A file saved without BINANCE_TESTNET must not turn the testnet off
+        if exchange.get('testnet') is False and _testnet_from_env():
+            exchange = {**exchange, 'testnet': True}
         
         return cls(
             mode=TradingMode(data.get('mode', 'backtest')),

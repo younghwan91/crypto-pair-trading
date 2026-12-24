@@ -15,7 +15,7 @@ from tqdm import tqdm
 from quantbox.core.config import Config, TradingMode
 from quantbox.core.events import (
     EventQueue, EventType, Event, MarketEvent, SignalEvent, 
-    OrderEvent, FillEvent, OrderSide, SignalType, create_pair_orders
+    OrderEvent, FillEvent, OrderSide, SignalType, EXIT_SIGNALS, create_pair_orders
 )
 from quantbox.core.portfolio import Portfolio
 from quantbox.core.execution import (
@@ -34,8 +34,6 @@ class TradingEngine:
     Provides unified interface for backtest and live trading,
     ensuring identical logic execution in both modes.
     """
-    
-    EXIT_SIGNALS = (SignalType.EXIT_LONG, SignalType.EXIT_SHORT, SignalType.CLOSE_ALL)
     
     def __init__(
         self,
@@ -76,7 +74,7 @@ class TradingEngine:
         # Pair entries in flight, keyed by the signal that created them
         self._entries: Dict[str, Dict] = {}
         self._entering: set = set()  # their symbols
-        self._unclosed: set = set()  # symbols whose closing order failed
+        self._unclosed: Dict[str, float] = {}  # quantity a closing order left open
         self._price_time: Dict[str, datetime] = {}
         
         # Register event handlers
@@ -135,7 +133,7 @@ class TradingEngine:
             return
         
         # Exits close what is held; they are never sized as new orders
-        if event.signal_type in self.EXIT_SIGNALS:
+        if event.signal_type in EXIT_SIGNALS:
             self.close_pair_position(event.symbol1, event.symbol2)
             return
         
@@ -159,7 +157,7 @@ class TradingEngine:
         """Validate if signal should be acted upon."""
         # Exits reduce risk: no entry limit may block them, least of all the
         # drawdown limit, which would trap a losing position.
-        if signal.signal_type in self.EXIT_SIGNALS:
+        if signal.signal_type in EXIT_SIGNALS:
             return True
         
         if self.halted or self._entering & {signal.symbol1, signal.symbol2}:
@@ -246,11 +244,12 @@ class TradingEngine:
         
         if entry is not None:
             self._settle_leg(event, fill, entry)
-        elif fill is None and event.reduce_only:
-            held = abs(self.portfolio.get_position_size(event.symbol))
-            if event.quantity >= held * 0.999:
-                logger.error(f"{event.symbol} is still open; closing is retried on the next bar")
-                self._unclosed.add(event.symbol)
+        elif event.reduce_only:
+            requested = self.execution.round_quantity(event.quantity, event.symbol)
+            missing = requested - (fill.fill_quantity if fill else 0.0)
+            if missing > requested * 1e-6:
+                logger.error(f"{missing:g} {event.symbol} not closed; retried on the next bar")
+                self._unclosed[event.symbol] = missing
     
     def _settle_leg(self, order: OrderEvent, fill: Optional[FillEvent], entry: Dict):
         """Keep both legs of an entry in proportion, also after partial fills."""
@@ -340,20 +339,16 @@ class TradingEngine:
         
         # Update execution handler for backtest
         if isinstance(self.execution, BacktestExecutionHandler):
-            self.execution.update_market_data(
-                timestamp, 
-                self.current_prices,
-                {s: d for s, d in data.items()}
-            )
+            self.execution.update_market_data(timestamp, self.current_prices)
         
         self._run_callbacks(self._on_bar_callbacks, timestamp, data)
     
     def process_events(self):
         """Process all events in the queue."""
         # Retry closes that failed on an earlier bar
-        retry, self._unclosed = self._unclosed, set()
-        for symbol in retry:
-            self._queue_close(symbol)
+        retry, self._unclosed = self._unclosed, {}
+        for symbol, quantity in retry.items():
+            self._queue_close(symbol, quantity)
         
         self.event_queue.process_all()
         self._entries.clear()
@@ -385,14 +380,14 @@ class TradingEngine:
         for symbol in (symbol1, symbol2):
             self._queue_close(symbol)
     
-    def _queue_close(self, symbol: str):
-        """Queue the order that closes whatever is held in a symbol."""
-        quantity = self.portfolio.get_position_size(symbol)
-        if abs(quantity) > 1e-10:
+    def _queue_close(self, symbol: str, quantity: Optional[float] = None):
+        """Queue the order that closes a position, or only the given quantity of it."""
+        held = self.portfolio.get_position_size(symbol)
+        if abs(held) > 1e-10:
             self.event_queue.put(OrderEvent(
                 symbol=symbol,
-                side=OrderSide.SELL if quantity > 0 else OrderSide.BUY,
-                quantity=abs(quantity),
+                side=OrderSide.SELL if held > 0 else OrderSide.BUY,
+                quantity=abs(held) if quantity is None else quantity,
                 reduce_only=True
             ))
     

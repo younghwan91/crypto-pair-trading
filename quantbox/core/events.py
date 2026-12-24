@@ -34,6 +34,9 @@ class SignalType(Enum):
     CLOSE_ALL = "CLOSE_ALL"
 
 
+EXIT_SIGNALS = (SignalType.EXIT_LONG, SignalType.EXIT_SHORT, SignalType.CLOSE_ALL)
+
+
 class OrderType(Enum):
     """Types of orders."""
     MARKET = "MARKET"

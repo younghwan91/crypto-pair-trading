@@ -4,6 +4,7 @@ import dataclasses
 import json
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
 import pytest
 
 from quantbox.core.config import Config, ExchangeConfig, RiskConfig, TradingMode
@@ -453,7 +454,7 @@ def test_credentials_are_not_in_repr_or_saved_file(tmp_path):
 
 
 def test_config_file_round_trip_keeps_every_setting(tmp_path):
-    config = make_config(TradingMode.PAPER, max_drawdown=0.07, stop_loss_pct=0.01)
+    config = make_config(TradingMode.PAPER, max_drawdown=0.07, leverage=2)
     config.strategy.max_holding_periods = 7
     path = tmp_path / "config.json"
     config.save(path)
@@ -482,7 +483,118 @@ def test_mistyped_testnet_flag_is_not_mainnet(monkeypatch):
         ExchangeConfig()
 
 
+def test_saved_config_does_not_turn_the_testnet_off(monkeypatch, tmp_path):
+    Config().save(str(tmp_path / "c.json"))
+    assert Config.from_file(str(tmp_path / "c.json")).exchange.testnet is False
+    monkeypatch.setenv("BINANCE_TESTNET", "true")
+    assert Config.from_file(str(tmp_path / "c.json")).exchange.testnet is True
+
+
 def test_testnet_flag_comes_from_env(monkeypatch):
     monkeypatch.setenv("BINANCE_TESTNET", "true")
     assert ExchangeConfig().testnet is True
     assert ExchangeConfig(testnet=False).testnet is False
+
+
+@pytest.mark.parametrize('filled', ['0', '1.0'])
+def test_unsettled_order_halts_instead_of_counting_as_rejected(filled):
+    client = FakeClient()
+    accept = client.accept
+
+    def leave_open(params):
+        order = accept(params)
+        if params['symbol'] == 'BBB':
+            order.update(status='NEW' if filled == '0' else 'PARTIALLY_FILLED', executedQty=filled)
+        return order
+    client.accept = leave_open
+
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG)
+    assert engine.halted
+    assert [p['symbol'] for p in client.sent] == ['AAA', 'BBB']  # nothing unwound blindly
+
+
+def test_order_that_settles_after_a_moment_is_booked():
+    client = FakeClient()
+    accept = client.accept
+
+    def settle_on_lookup(params):
+        order = accept(params)
+        return {**order, 'status': 'NEW', 'executedQty': '0', 'avgPrice': '0'}
+    client.accept = settle_on_lookup
+    assert live(client).execute_order(buy(1.0)).fill_quantity == 1.0
+
+
+def test_partly_filled_exit_is_finished_on_the_next_bar():
+    client = FakeClient()
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG)
+    accept = client.accept
+
+    def expire(params):
+        order = accept(params)
+        if params['symbol'] == 'BBB':
+            order.update(status='EXPIRED', executedQty='1.0')
+        return order
+    client.accept = expire
+    signal(engine, SignalType.CLOSE_ALL)
+    assert set(sizes(engine)) == {'BBB'}
+
+    client.accept = accept
+    next_bar(engine)
+    assert sizes(engine) == {}
+
+
+def test_rejected_unwind_is_retried_without_closing_the_hedged_part():
+    client = FakeClient()
+    accept = client.accept
+
+    def fill_bbb_partly(params):
+        order = accept(params)
+        if params['symbol'] == 'BBB':
+            order.update(status='EXPIRED', executedQty='1.0')
+        return order
+
+    def reject_unwind(n, params):
+        if 'reduceOnly' in params:
+            raise ApiError(-1003)
+    client.accept, client.on_create = fill_bbb_partly, reject_unwind
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG)
+    assert sizes(engine)['AAA'] > 4
+
+    client.accept, client.on_create = accept, lambda n, params: None
+    next_bar(engine)
+    assert sizes(engine)['AAA'] == pytest.approx(1.0, abs=0.11)
+    assert sizes(engine)['BBB'] == -1.0
+
+
+@pytest.mark.parametrize('side, expected', [(OrderSide.BUY, 101.0), (OrderSide.SELL, 99.0)])
+def test_simulated_fills_pay_slippage_on_a_flat_bar(side, expected):
+    # Paper bars have open == high == low == close
+    engine = TradingEngine(make_config(TradingMode.PAPER, slippage=0.01), FakeClient())
+    engine.update_market_data(NOW, engine._fetch_current_data(['AAA']))
+    fill = engine.execution.execute_order(OrderEvent(symbol='AAA', side=side, quantity=1.0))
+    assert fill.fill_price == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('kind, direction', [(SignalType.LONG, 1), (SignalType.SHORT, -1)])
+def test_engine_backtest_books_the_pair_pnl(kind, direction):
+    index = pd.date_range('2024-01-01', periods=4, freq='h')
+    data = {s: pd.DataFrame({c: p for c in ('Open', 'High', 'Low', 'Close')}, index=index, dtype=float)
+            for s, p in (('AAA', [100, 100, 110, 110]), ('BBB', [100] * 4))}
+    seen = []
+
+    def strategy(engine, timestamp, bars):
+        seen.append(timestamp)
+        if timestamp in (index[0], index[2]):
+            engine.generate_signal('AAA', 'BBB', kind if timestamp == index[0] else SignalType.CLOSE_ALL,
+                                   z_score=0.0, hedge_ratio=1.0)
+    engine = TradingEngine(make_config(TradingMode.BACKTEST, trading_fee=0.0, slippage=0.0))
+    results = engine.run_backtest(data, strategy, progress=False)
+
+    bought = engine.execution.fill_history[0].fill_quantity
+    assert seen == list(index) and engine.portfolio.positions == {}
+    assert engine.portfolio.total_equity == pytest.approx(
+        engine.portfolio.initial_capital + direction * bought * 10.0)
+    assert len(results['equity_curve']) == 4

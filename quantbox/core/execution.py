@@ -82,22 +82,15 @@ class BacktestExecutionHandler(ExecutionHandler):
         self.current_time: datetime = datetime.now(timezone.utc)
         self.order_history: List[OrderEvent] = []
         self.fill_history: List[FillEvent] = []
-        
-        # Simulation settings
-        self.use_ohlc_slippage = True  # Use high/low for slippage
-        self.current_ohlc: Dict[str, Dict] = {}  # symbol -> {open, high, low, close}
     
     def update_market_data(
         self, 
         timestamp: datetime,
-        prices: Dict[str, float],
-        ohlc: Optional[Dict[str, Dict]] = None
+        prices: Dict[str, float]
     ):
         """Update current market data for simulation."""
         self.current_time = timestamp
         self.current_prices = prices
-        if ohlc:
-            self.current_ohlc = ohlc
     
     def get_current_price(self, symbol: str) -> float:
         """Get current simulated price."""
@@ -105,23 +98,10 @@ class BacktestExecutionHandler(ExecutionHandler):
     
     def get_execution_price(self, symbol: str, side: OrderSide) -> float:
         """
-        Get execution price considering slippage.
-        
-        Uses OHLC data if available for more realistic simulation.
+        Current price plus slippage. The high and low of the bar are no limit:
+        orders fill at its close, so slippage happens after them.
         """
-        base_price = self.get_current_price(symbol)
-        
-        if self.use_ohlc_slippage and symbol in self.current_ohlc:
-            ohlc = self.current_ohlc[symbol]
-            slipped = self.calculate_slippage(base_price, side)
-            if side == OrderSide.BUY:
-                # Buy at higher price (ask simulation)
-                return min(ohlc.get('high', slipped), slipped)
-            else:
-                # Sell at lower price (bid simulation)
-                return max(ohlc.get('low', slipped), slipped)
-        else:
-            return self.calculate_slippage(base_price, side)
+        return self.calculate_slippage(self.get_current_price(symbol), side)
     
     def execute_order(self, order: OrderEvent) -> Optional[FillEvent]:
         """
@@ -188,6 +168,7 @@ class LiveExecutionHandler(ExecutionHandler):
     # No code (network), unparsable reply (0), internal error or timeout: the
     # order may have been accepted. Any other code is a definite rejection.
     AMBIGUOUS_ERRORS = (None, 0, -1000, -1001, -1006, -1007)
+    FINAL_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED')
     
     def __init__(self, config: Config, client=None):
         super().__init__(config)
@@ -399,14 +380,27 @@ class LiveExecutionHandler(ExecutionHandler):
         )
     
     def _fill_from_result(self, order: OrderEvent, result: Dict) -> Optional[FillEvent]:
-        """Build a fill from the exchange response, or None if nothing was executed."""
-        if float(result.get('executedQty', 0)) <= 0:
-            # Accepted but not matched yet: read the final state
+        """
+        Build a fill from the exchange response, or None if nothing was executed.
+        
+        Raises OrderStateUnknown while the order can still be filled.
+        """
+        for attempt in range(self.max_retries):
+            if result.get('status') in self.FINAL_STATUSES:
+                break
+            if attempt:
+                time.sleep(self.retry_delay * (2 ** (attempt - 1)))
             result = self._find_order(order) or result
         
         quantity = float(result.get('executedQty', 0))
         price = float(result.get('avgPrice') or 0)
-        if quantity <= 0 or price <= 0:
+        if result.get('status') not in self.FINAL_STATUSES or (quantity > 0 and price <= 0):
+            raise OrderStateUnknown(
+                f"Order {order.order_id} ({order.symbol} {order.side.value} {order.quantity}) "
+                f"is accepted but unsettled: status={result.get('status')}, "
+                f"executedQty={quantity}, avgPrice={price}; check the exchange"
+            )
+        if quantity <= 0:
             logger.error(
                 f"Order {order.order_id} ({order.symbol}) not filled: "
                 f"status={result.get('status')}, executedQty={quantity}, avgPrice={price}"
