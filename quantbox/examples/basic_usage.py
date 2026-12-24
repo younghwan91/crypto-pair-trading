@@ -8,7 +8,7 @@ use the offline demo on synthetic data instead:
     uv run python -m quantbox.examples.offline_demo
 
 This script demonstrates:
-1. Data download and caching
+1. Data download
 2. Pair selection with filters
 3. Backtesting
 4. Parameter optimization

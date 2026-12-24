@@ -21,7 +21,7 @@ flowchart LR
     Utils["Utils\nnumba_ops · TransactionCosts"] -.-> Core
 ```
 
-**이벤트 흐름:** `MarketData (가격 수신)` ➔ `Signal (신호 생성)` ➔ `Order (주문 생성)` ➔ `Fill (체결 처리)` ➔ `Position Update (포지션 갱신)`
+**이벤트 흐름:** `Market (가격 수신)` ➔ `Signal (신호 생성)` ➔ `Order (주문 생성)` ➔ `Fill (체결 처리)` ➔ `Position Update (포지션 갱신)`
 
 ---
 
@@ -52,7 +52,7 @@ config = Config(
 )
 ```
 
-`Config`는 설정을 영역별로 묶으며 모든 값에 기본값이 있다. `Config.save()`와 `Config.from_file()`은 API 자격증명을 뺀 전체 설정을 저장하고 읽는다. 자격증명은 환경변수로만 받는다.
+`Config`는 설정을 영역별로 묶으며 모든 값에 기본값이 있다. `Config.save()`와 `Config.from_file()`은 API 자격증명을 뺀 전체 설정을 저장하고 읽는다. 자격증명은 환경변수로만 받는다. `TradingEngine`이 읽는 값은 `mode`, `exchange`, `risk`, `backtest.initial_capital`, `data.quote_currency`다. 엔진이 스스로 손절하지는 않으므로 `config.strategy` 값은 전략에 직접 넘겨야 한다.
 
 #### 1.2 Events (이벤트 시스템)
 
@@ -220,7 +220,7 @@ if wfa_results:  # empty when no parameters reach min_trades in training
     print(wfa_results["summary"])
 ```
 
-창마다 `formation_periods` 봉으로 페어를 고르고 `trading_periods` 봉 동안 거래한다. `pair_selector`를 넘기지 않으면 `min_correlation`과 `max_cointegration_pvalue`를 적용한 기본 필터를 쓴다. 페어의 자본은 두 다리에 나눠 배분하고 수수료와 슬리피지는 진입과 청산에 모두 매긴다. 주문은 신호가 나온 봉의 종가에 체결된다. 비율 지표는 봉 간격에 맞춰 연율화한다.
+창마다 `formation_periods` 봉으로 페어를 고르고 `trading_periods` 봉 동안 거래한다. 필터를 통과한 페어 중 형성 구간 마지막 봉의 |z|가 `entry_zscore` 이상 5 이하인 것만 거래한다. 창의 마지막 봉까지 열려 있는 포지션은 청산하므로(`end_of_window`) `max_holding_periods`는 `trading_periods`보다 짧을 때만 의미가 있다. `pair_selector`를 넘기지 않으면 `min_correlation`과 `max_cointegration_pvalue`를 적용한 기본 필터를 쓴다. 페어의 자본은 두 다리에 나눠 배분하고 수수료와 슬리피지는 진입과 청산에 모두 매긴다. 주문은 신호가 나온 봉의 종가에 체결된다. 비율 지표는 봉 간격에 맞춰 연율화한다.
 
 **주요 성과 지표**: `total_return_pct`, `annualized_return`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `win_rate`, `profit_factor`.
 

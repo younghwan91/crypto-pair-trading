@@ -21,7 +21,7 @@ flowchart LR
     Utils["Utils\nnumba_ops · TransactionCosts"] -.-> Core
 ```
 
-**Event Flow:** `MarketData` ➔ `Signal` ➔ `Order` ➔ `Fill` ➔ `Position Update`
+**Event Flow:** `Market` ➔ `Signal` ➔ `Order` ➔ `Fill` ➔ `Position Update`
 
 ---
 
@@ -52,7 +52,7 @@ config = Config(
 )
 ```
 
-`Config` groups its settings in sections; everything has a default. `Config.save()` and `Config.from_file()` store all settings except the API credentials, which only come from the environment.
+`Config` groups its settings in sections; everything has a default. `Config.save()` and `Config.from_file()` store all settings except the API credentials, which only come from the environment. `TradingEngine` reads `mode`, `exchange`, `risk`, `backtest.initial_capital` and `data.quote_currency`; it applies no stop of its own, so pass `config.strategy` values on to your strategy.
 
 #### 1.2 Events
 
@@ -220,7 +220,7 @@ if wfa_results:  # empty when no parameters reach min_trades in training
     print(wfa_results["summary"])
 ```
 
-Each window selects pairs on `formation_periods` bars, then trades them for `trading_periods` bars. Without a `pair_selector`, the default filters are used with `min_correlation` and `max_cointegration_pvalue`. The capital of a pair is split over both legs, and fees and slippage are charged on entry and exit. Orders fill at the close of the bar that produced the signal. Ratios are annualized from the bar spacing.
+Each window selects pairs on `formation_periods` bars, then trades them for `trading_periods` bars. Of the pairs that pass the filters, only those whose |z| on the last formation bar is between `entry_zscore` and 5 are traded. Whatever is open on the last bar of the window is closed (`end_of_window`), so `max_holding_periods` only matters when it is shorter than `trading_periods`. Without a `pair_selector`, the default filters are used with `min_correlation` and `max_cointegration_pvalue`. The capital of a pair is split over both legs, and fees and slippage are charged on entry and exit. Orders fill at the close of the bar that produced the signal. Ratios are annualized from the bar spacing.
 
 **Key Performance Metrics**: `total_return_pct`, `annualized_return`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `win_rate`, `profit_factor`.
 

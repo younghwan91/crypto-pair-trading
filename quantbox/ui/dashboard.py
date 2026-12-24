@@ -300,7 +300,7 @@ if __name__ == "__main__":
     try:
         from streamlit.runtime import exists as in_streamlit
     except ImportError:
-        raise SystemExit("Streamlit is not installed: uv run --with streamlit --with plotly "
+        raise SystemExit("Streamlit is not installed: uv run --group dashboard "
                          "python -m quantbox.ui.dashboard")
     if in_streamlit():
         _streamlit_page(sys.argv)

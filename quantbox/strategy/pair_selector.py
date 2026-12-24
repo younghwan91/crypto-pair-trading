@@ -265,7 +265,7 @@ class PairSelector:
         
         Args:
             candidates: List of pair candidates
-            weights: Dict of metric -> weight (default equal weights)
+            weights: Dict of metric -> weight (default: see below)
             
         Returns:
             Sorted list of candidates

@@ -21,7 +21,7 @@ Usage (offline, synthetic data; see quantbox/examples/offline_demo.py):
     results = runner.run_backtest(data, pair_selector=PairSelector(), progress=False)
     print(results["metrics"].summary())
 
-    Real Binance data: DataDownloader().download_multiple(...) returns the same
+    Real Binance data: DataDownloader(client, config).download_multiple(...) returns the same
     Dict[symbol, DataFrame] shape (network required). Naive bar timestamps are
     treated as UTC.
 

@@ -21,7 +21,7 @@ class Strategy(ABC):
     
     Strategies must implement:
     - on_bar(): Called on each new bar of data
-    - on_signal(): Called to generate trading signals
+    - calculate_signal(): Called to generate trading signals
     """
     
     def __init__(self, name: str, config: Dict = None):

@@ -17,3 +17,4 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest>=8"]
+dashboard = ["plotly>=6", "streamlit>=1.40"]

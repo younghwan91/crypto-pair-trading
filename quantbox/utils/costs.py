@@ -56,7 +56,7 @@ class TransactionCosts:
             price: Current market price
             quantity: Order quantity
             is_buy: True if buying, False if selling
-            volume: Average daily volume (for volume impact)
+            volume: Average daily volume in quote currency (USDT), not coins (for volume impact)
             spread: Current bid-ask spread (for spread-based)
             
         Returns:
@@ -109,7 +109,7 @@ class TransactionCosts:
             quantity: Trade quantity
             is_buy: Buy or sell
             is_maker: Maker (limit) or taker (market) order
-            volume: Average daily volume
+            volume: Average daily volume in quote currency (USDT), not coins
             spread: Current spread
             holding_periods: Number of 8h periods held (for funding)
             
@@ -159,7 +159,7 @@ class TransactionCosts:
             entry_price: Entry price
             quantity: Position size
             is_maker: Using limit orders
-            volume: Average daily volume
+            volume: Average daily volume in quote currency (USDT), not coins
             expected_holding_8h: Expected holding period in 8h blocks
             
         Returns:
@@ -196,12 +196,12 @@ class TransactionCosts:
             entry_price: Entry price
             quantity: Position size
             is_maker: Using limit orders
-            volume: Average daily volume
+            volume: Average daily volume in quote currency (USDT), not coins
             expected_holding_8h: Expected holding period
             risk_multiple: Multiple of costs for safety margin
             
         Returns:
-            Minimum price change required (as percentage)
+            Minimum price change required, as a fraction (0.01 = 1%)
         """
         roundtrip = self.estimate_roundtrip_cost(
             entry_price, quantity, is_maker, volume, expected_holding_8h
