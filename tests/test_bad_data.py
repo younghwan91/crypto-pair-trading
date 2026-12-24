@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.signal import lfilter
 
 from quantbox.backtest.metrics import PerformanceMetrics
 from quantbox.backtest.runner import BacktestRunner
@@ -13,7 +14,9 @@ from quantbox.data.cache import DataCache
 from quantbox.data.preprocessor import DataPreprocessor
 from quantbox.optimization.optimizer import GridSearchOptimizer
 from quantbox.optimization.sensitivity import SensitivityAnalyzer, SensitivityResult
-from quantbox.strategy.filters import CorrelationFilter, FilterPipeline, HalfLifeFilter
+from quantbox.strategy.filters import (
+    CointegrationFilter, CorrelationFilter, FilterPipeline, HalfLifeFilter, HurstFilter, StationarityFilter,
+)
 from quantbox.strategy.pair_selector import PairSelector
 from quantbox.utils.numba_ops import calculate_hurst_exponent, calculate_rolling_zscore, rolling_correlation
 from tests.test_backtest_accounting import CLOSE, OPEN, flat, run, sig
@@ -36,6 +39,17 @@ def test_bad_close_is_treated_as_a_gap(bad, bar):
     results = run(data, {0: sig(OPEN), 5: sig(CLOSE)})
     assert np.isfinite(results["equity_curve"]["equity"]).all()
     assert np.isfinite(results["metrics"].total_return_pct)
+
+
+@pytest.mark.parametrize("filter_", [
+    CointegrationFilter(), StationarityFilter(), HalfLifeFilter(max_half_life=20), HurstFilter(max_hurst=0.35)])
+def test_filters_accept_a_cointegrated_pair_and_reject_random_walks(filter_):
+    rng = np.random.default_rng(0)
+    walks = np.cumsum(rng.normal(0, 0.01, (2000, 2)), axis=0)
+    spread = lfilter([1], [1, -0.8], rng.normal(0, 0.005, 2000))  # AR(1), half-life 3 bars
+    a, b, c = (pd.Series(np.exp(x)) for x in (2 * walks[:, 0] + spread, walks[:, 0], walks[:, 1]))
+    assert filter_.apply(a, b).passed
+    assert not filter_.apply(b, c).passed
 
 
 def test_one_bad_bar_does_not_remove_a_symbol():
