@@ -81,6 +81,12 @@ def test_every_signal_of_a_bar_is_traded():
     assert set(trades["exit_reason"]) == {"signal"}
 
 
+@pytest.mark.parametrize("kind", [SignalType.EXIT_LONG, SignalType.EXIT_SHORT, SignalType.CLOSE_ALL])
+def test_every_exit_signal_closes(kind):
+    trades = run(flat(), {0: sig(OPEN), 4: sig(kind)})["trades"]
+    assert trades["exit_reason"].tolist() == ["signal"]
+
+
 def test_strategy_returns_all_pairs():
     strategy = PairTradingStrategy()
     rng = np.random.default_rng(0)
@@ -94,14 +100,15 @@ def test_strategy_returns_all_pairs():
     assert [(s["symbol1"], s["type"]) for s in signals] == [("A", OPEN), ("C", OPEN)]
 
 
+@pytest.mark.parametrize("kind, direction", [(SignalType.LONG, 1), (SignalType.SHORT, -1)])
 @pytest.mark.parametrize("hedge_ratio", [0.5, 1.0, 3.0])
-def test_costs_and_pnl_cover_both_legs(hedge_ratio):
+def test_costs_and_pnl_cover_both_legs(hedge_ratio, kind, direction):
     data = flat("AB")
     data["A"].iloc[FORMATION + 2:, :4] = 110.0
-    script = {0: sig(OPEN, hedge_ratio=hedge_ratio), 5: sig(CLOSE, hedge_ratio=hedge_ratio)}
+    script = {0: sig(kind, hedge_ratio=hedge_ratio), 5: sig(CLOSE, hedge_ratio=hedge_ratio)}
     results = run(data, script, trading_fee=0.001, slippage=0.0, initial_capital=2000.0)
     # 1000 USDT per pair, split 1 : h; 0.1% of 1000 on entry and on exit
-    expected = np.log(1.1) * 1000 / (1 + hedge_ratio) - 2.0
+    expected = direction * np.log(1.1) * 1000 / (1 + hedge_ratio) - 2.0
     assert results["trades"]["pnl"].item() == pytest.approx(expected)
 
 
@@ -124,6 +131,42 @@ def test_entry_cost_is_visible_while_the_position_is_open():
 def test_bars_held_and_no_entry_on_the_last_bar():
     trades = run(flat("AB"), {1: sig(OPEN), 5: sig(CLOSE), 9: sig(OPEN)})["trades"]
     assert trades["bars_held"].tolist() == [4]
+
+
+def test_pairs_are_chosen_without_seeing_the_trading_window():
+    seen = []
+
+    class Recorder(StubSelector):
+        def select_pairs(self, data, progress=False):
+            seen.append([df.index for df in data.values()])
+            return super().select_pairs(data)
+
+    class Strategy(ScriptedStrategy):
+        def add_pair(self, candidate, data1, data2):
+            seen.append([data1.index, data2.index])
+
+        def on_bar(self, timestamp, data):
+            assert max(index[-1] for call in seen for index in call) < timestamp
+            traded.append(timestamp)
+
+    traded = []
+    data = flat("AB", bars=FORMATION + 2 * TRADING)
+    config = BacktestConfig(formation_periods=FORMATION, trading_periods=TRADING)
+    BacktestRunner(config).run_backtest(data, Recorder("AB"), Strategy({}), progress=False)
+    assert traded == list(data["A"].index[FORMATION:])
+    assert len(seen) == 4 and all(len(index) == FORMATION for call in seen for index in call)
+
+
+@pytest.mark.parametrize("signal, z, bars, reason", [
+    (1, -0.6, 1, ""), (1, -0.5, 1, "mean_reversion"), (1, -5.9, 1, ""), (1, -6.0, 1, "stop_loss"),
+    (-1, 0.6, 1, ""), (-1, 0.5, 1, "mean_reversion"), (-1, 5.9, 1, ""), (-1, 6.0, 1, "stop_loss"),
+    (1, -2.5, 9, ""), (1, -2.5, 10, "max_holding"),
+])
+def test_exit_rules(signal, z, bars, reason):
+    strategy = PairTradingStrategy(
+        config={"exit_zscore": 0.5, "stop_loss_zscore": 3.5, "max_holding_periods": 10})
+    state = {"signal": signal, "entry_z_score": -2.5 * signal, "bars_held": bars}
+    assert strategy.should_exit(z, state) == (bool(reason), reason)
 
 
 def test_position_survives_a_gap_at_the_end_of_the_window():
@@ -189,7 +232,10 @@ def test_sampled_bar_counts_become_integers():
 
 # --- walk-forward and optimizer --------------------------------------------
 
-def test_walk_forward_trades_out_of_sample_and_reruns_clean():
+def test_walk_forward_trades_out_of_sample_and_reruns_clean(monkeypatch):
+    # The statistical filters are not the subject here and may reject every window
+    monkeypatch.setattr(BacktestRunner, "_default_selector",
+                        lambda self: StubSelector(("AAAUSDT", "BBBUSDT")))
     data = {s: df for s, df in synthetic_market(620).items() if s in ("AAAUSDT", "BBBUSDT")}
     bounds = {"entry_zscore": (1.0, 1.0), "formation_periods": (120, 120), "trading_periods": (24, 24)}
     wfa = WalkForwardAnalysis(train_periods=500, test_periods=120, step_periods=120, min_trades=1)

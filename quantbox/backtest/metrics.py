@@ -266,7 +266,7 @@ def calculate_monthly_returns(equity_curve: pd.DataFrame) -> pd.DataFrame:
     """
     Calculate monthly returns table.
     """
-    if 'equity' not in equity_curve.columns:
+    if equity_curve.empty or 'equity' not in equity_curve.columns:
         return pd.DataFrame()
     
     equity = equity_curve['equity'].copy()

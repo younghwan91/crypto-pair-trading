@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from quantbox.core.config import Config
 from quantbox.core.timeline import build_timeline, infer_periods_per_year
-from quantbox.core.events import SignalType, SignalEvent
+from quantbox.core.events import SignalType, SignalEvent, EXIT_SIGNALS
 from quantbox.strategy.pair_strategy import PairTradingStrategy
 from quantbox.strategy.filters import create_default_pipeline
 from quantbox.strategy.pair_selector import PairSelector, PairCandidate
@@ -85,9 +85,11 @@ class BacktestRunner:
     
     Features:
     - Rolling window backtesting
-    - Walk-forward analysis
-    - Monte Carlo simulation
     - Transaction cost modeling
+    
+    This is a simulation of its own, without the orders, position limits and
+    drawdown limit of TradingEngine. See also WalkForwardAnalysis and
+    monte_carlo_analysis.
     """
     
     def __init__(
@@ -295,8 +297,12 @@ class BacktestRunner:
                 signals = [signals]
             
             for signal in signals:
-                if is_last_bar and signal['type'] != SignalType.CLOSE_ALL:
-                    continue  # would be closed on this same bar, for a sure loss
+                if signal['type'] not in EXIT_SIGNALS and (
+                    is_last_bar  # would be closed on this same bar, for a sure loss
+                    or signal['symbol1'] not in bar_data
+                    or signal['symbol2'] not in bar_data
+                ):
+                    continue
                 self._process_signal(signal, timestamp, last_bars, positions)
             
             if is_last_bar:
@@ -345,7 +351,7 @@ class BacktestRunner:
                     'bars_held': 0
                 }
                 
-        elif signal_type == SignalType.CLOSE_ALL:
+        elif signal_type in EXIT_SIGNALS:
             # Exit signal
             if pair in positions and positions[pair].get('is_open', False):
                 self._close_position(
