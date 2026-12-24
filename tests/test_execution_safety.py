@@ -470,6 +470,18 @@ def test_config_file_with_credentials_is_refused(tmp_path):
         Config.from_file(path)
 
 
+@pytest.mark.parametrize("value, expected", [("on", True), (" TRUE ", True), ("0", False), ("", False)])
+def test_testnet_flag_spellings(monkeypatch, value, expected):
+    monkeypatch.setenv("BINANCE_TESTNET", value)
+    assert ExchangeConfig().testnet is expected
+
+
+def test_mistyped_testnet_flag_is_not_mainnet(monkeypatch):
+    monkeypatch.setenv("BINANCE_TESTNET", "ture")
+    with pytest.raises(ValueError, match="BINANCE_TESTNET"):
+        ExchangeConfig()
+
+
 def test_testnet_flag_comes_from_env(monkeypatch):
     monkeypatch.setenv("BINANCE_TESTNET", "true")
     assert ExchangeConfig().testnet is True

@@ -47,6 +47,16 @@ class Interval(Enum):
         return self.minutes * 60 * 1000
 
 
+def _testnet_from_env() -> bool:
+    """BINANCE_TESTNET as a flag. A typo must not silently mean real money."""
+    value = os.environ.get("BINANCE_TESTNET", "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    raise ValueError("BINANCE_TESTNET must be true or false")
+
+
 @dataclass
 class ExchangeConfig:
     """Exchange connection configuration."""
@@ -65,7 +75,7 @@ class ExchangeConfig:
         if not self.api_secret:
             self.api_secret = os.environ.get("BINANCE_API_SECRET", "")
         if self.testnet is None:
-            self.testnet = os.environ.get("BINANCE_TESTNET", "").lower() in ("1", "true", "yes")
+            self.testnet = _testnet_from_env()
 
     @property
     def has_credentials(self) -> bool:
