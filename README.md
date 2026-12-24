@@ -39,7 +39,7 @@ Backtest (synthetic data, fees + slippage included):
 Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 ```
 
-These numbers come from synthetic data in [offline_demo.py](quantbox/examples/offline_demo.py) and only show that the engine runs, not that a strategy works. Swap `synthetic_market()` for Binance data via `DataDownloader` (see [basic_usage.py](quantbox/examples/basic_usage.py)). For live trading (`TradingMode.LIVE`), copy `.env.example` to `.env` and export `BINANCE_API_KEY` and `BINANCE_API_SECRET`. This repo is not on PyPI; install from source as above.
+These numbers come from synthetic data in [offline_demo.py](quantbox/examples/offline_demo.py) and only show that the engine runs, not that a strategy works. Swap `synthetic_market()` for Binance data via `DataDownloader` (see [basic_usage.py](quantbox/examples/basic_usage.py)). For live trading (`TradingMode.LIVE`), copy `.env.example` to `.env` and export `BINANCE_API_KEY`, `BINANCE_API_SECRET` and `BINANCE_TESTNET` (unset means the real exchange; `.env` is not loaded automatically). This repo is not on PyPI; install from source as above.
 
 ## What it does
 
