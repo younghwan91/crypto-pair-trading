@@ -1,8 +1,7 @@
 """
-Numba-accelerated functions for performance-critical calculations.
+Numba-compiled statistics for research scripts.
 
-These optimizations significantly improve backtesting speed and enable
-real-time signal generation in live trading.
+The backtest engine does not use them; it works on pandas and statsmodels.
 """
 
 import numpy as np
@@ -18,7 +17,7 @@ def calculate_rolling_zscore(
     """
     Calculate rolling z-score with Numba acceleration.
     
-    ~10x faster than pandas rolling().mean()/std()
+    Uses the population std of each window (pandas defaults to the sample std).
     
     Args:
         spread: Price spread series
@@ -206,8 +205,6 @@ def calculate_max_drawdown(equity_curve: np.ndarray) -> Tuple[float, int, int]:
 def correlation_matrix(returns: np.ndarray) -> np.ndarray:
     """
     Calculate correlation matrix using Numba parallel processing.
-    
-    ~5x faster than np.corrcoef for large matrices.
     
     Args:
         returns: 2D array (assets x periods)

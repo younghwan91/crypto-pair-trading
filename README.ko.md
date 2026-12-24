@@ -45,7 +45,7 @@ Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 
 - **이벤트 기반 일체형 엔진**: `MarketData → Signal → Order → Fill → Position` 파이프라인이 백테스트·페이퍼·실거래(`TradingMode`)에서 동일하게 동작합니다.
 - **다단계 페어 필터링**: 상관계수, 공적분(Cointegration), Half-Life, Hurst 지수, ADF 정상성, 거래량 필터를 `FilterPipeline`으로 조합합니다.
-- **Numba JIT 가속 & 비용 모델**: Rolling Z-Score, Half-Life, Hurst, OLS 헤지 비율을 Numba로 20~30배 가속하고 바이낸스 선물 수수료와 슬리피지를 반영합니다.
+- **Numba 유틸리티 & 비용 모델**: Rolling Z-Score, Half-Life, Hurst, OLS 헤지 비율 함수를 Numba로 컴파일해 제공하고, 바이낸스 선물 수수료·슬리피지·펀딩 비용 모델을 포함합니다.
 - **Walk-Forward & 최적화**: Grid Search, Differential Evolution, 민감도 분석 및 Out-of-Sample 검증을 내장합니다.
 
 ## 모듈 구성
@@ -53,10 +53,10 @@ Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 | 모듈 | 역할 | 핵심 클래스 / 함수 |
 |---|---|---|
 | `quantbox.core` | 설정, 이벤트, 포트폴리오, 주문 실행 | `Config`, `Portfolio`, `SignalEvent`, `BacktestExecutionHandler`, `LiveExecutionHandler` |
-| `quantbox.data` | 바이낸스 데이터 수집 및 2단계 캐시 | `BinanceDataLoader`, `DataCache`, `CacheConfig` |
+| `quantbox.data` | 바이낸스 데이터 수집 및 2단계 캐시 | `DataDownloader`, `DataCache` |
 | `quantbox.strategy` | 페어 필터링 및 Z-Score 전략 | `FilterPipeline`, `PairTradingStrategy` |
 | `quantbox.backtest` | 백테스트 실행, 성과 지표, WFA | `BacktestRunner`, `calculate_metrics`, `WalkForwardAnalysis` |
-| `quantbox.optimization` | 파라미터 최적화 및 민감도 분석 | `GridSearchOptimizer`, `DifferentialEvolutionOptimizer`, `SensitivityAnalysis` |
+| `quantbox.optimization` | 파라미터 최적화 및 민감도 분석 | `GridSearchOptimizer`, `DifferentialEvolutionOptimizer`, `SensitivityAnalyzer` |
 | `quantbox.utils` | Numba JIT 연산 및 거래 비용 모델 | `calculate_rolling_zscore`, `ols_hedge_ratio`, `TransactionCosts` |
 
 모듈별 설정 옵션과 상세 예제는 [모듈별 상세 가이드](docs/guide.ko.md#모듈별-상세-가이드)에서 확인할 수 있습니다.
@@ -78,7 +78,7 @@ Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 
 ## 기여
 
-이슈와 PR을 환영합니다. PR을 열기 전에 `uv run --with pytest python -m pytest tests -q`로 테스트를 실행하시기 바랍니다.
+이슈와 PR을 환영합니다. PR을 열기 전에 `uv run pytest tests -q`로 테스트를 실행하시기 바랍니다.
 
 ## 같은 저자의 도구
 

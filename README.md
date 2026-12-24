@@ -45,7 +45,7 @@ These numbers come from synthetic data in [offline_demo.py](quantbox/examples/of
 
 - **Unified Event-Driven Engine**: Runs the same `MarketData → Signal → Order → Fill → Position` pipeline across backtest, paper, and live (`TradingMode`) execution.
 - **Multi-Stage Pair Filtering**: Combines correlation, cointegration, half-life, Hurst exponent, ADF stationarity, and volume filters via `FilterPipeline`.
-- **Numba JIT Acceleration & Cost Modeling**: Accelerates rolling Z-Score, half-life, Hurst, and OLS hedge ratio 20–30x with Numba, factoring in Binance futures fees and slippage.
+- **Numba Utilities & Cost Modeling**: Numba-compiled rolling Z-Score, half-life, Hurst, and OLS hedge ratio functions, plus a cost model for Binance futures fees, slippage and funding.
 - **Walk-Forward & Optimization**: Includes Grid Search, Differential Evolution, sensitivity analysis, and out-of-sample validation.
 
 ## Modules
@@ -53,10 +53,10 @@ These numbers come from synthetic data in [offline_demo.py](quantbox/examples/of
 | Module | Role | Key Classes / Functions |
 |---|---|---|
 | `quantbox.core` | Config, events, portfolio, order execution | `Config`, `Portfolio`, `SignalEvent`, `BacktestExecutionHandler`, `LiveExecutionHandler` |
-| `quantbox.data` | Binance data ingestion & 2-tier cache | `BinanceDataLoader`, `DataCache`, `CacheConfig` |
+| `quantbox.data` | Binance data ingestion & 2-tier cache | `DataDownloader`, `DataCache` |
 | `quantbox.strategy` | Pair filtering & Z-Score strategy | `FilterPipeline`, `PairTradingStrategy` |
 | `quantbox.backtest` | Backtest runner, performance metrics, WFA | `BacktestRunner`, `calculate_metrics`, `WalkForwardAnalysis` |
-| `quantbox.optimization` | Parameter optimization & sensitivity analysis | `GridSearchOptimizer`, `DifferentialEvolutionOptimizer`, `SensitivityAnalysis` |
+| `quantbox.optimization` | Parameter optimization & sensitivity analysis | `GridSearchOptimizer`, `DifferentialEvolutionOptimizer`, `SensitivityAnalyzer` |
 | `quantbox.utils` | Numba JIT ops & transaction cost model | `calculate_rolling_zscore`, `ols_hedge_ratio`, `TransactionCosts` |
 
 See the [Module Guide](docs/guide.md#module-guide) for configuration options and usage examples for each module.
@@ -78,7 +78,7 @@ See the [Module Guide](docs/guide.md#module-guide) for configuration options and
 
 ## Contributing
 
-Issues and pull requests are welcome. Run the test suite with `uv run --with pytest python -m pytest tests -q` before opening a PR.
+Issues and pull requests are welcome. Run the test suite with `uv run pytest tests -q` before opening a PR.
 
 ## More from the same author
 
