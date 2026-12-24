@@ -598,3 +598,64 @@ def test_engine_backtest_books_the_pair_pnl(kind, direction):
     assert engine.portfolio.total_equity == pytest.approx(
         engine.portfolio.initial_capital + direction * bought * 10.0)
     assert len(results['equity_curve']) == 4
+
+
+def test_engine_trade_figures_are_net_of_commission():
+    # AAA gains 0.5 per unit before a 1% fee each way: a loss
+    engine = make_engine(trading_fee=0.01, slippage=0.0)
+    signal(engine, SignalType.LONG)
+    next_bar(engine, prices={'AAA': 100.5, 'BBB': 100.0})
+    signal(engine, SignalType.CLOSE_ALL)
+    engine.portfolio.record_snapshot()
+    metrics = engine.portfolio.get_performance_metrics()
+    assert metrics['total_trades'] == 2 and metrics['winning_trades'] == 0
+    assert metrics['avg_trade_pnl'] * 2 == pytest.approx(metrics['final_equity'] - 10000.0)
+
+
+def test_paper_run_records_equity_and_shows_strategy_errors(caplog, monkeypatch):
+    monkeypatch.setattr('time.sleep', lambda s: None)
+    engine = TradingEngine(make_config(TradingMode.PAPER), FakeClient())
+    calls = []
+
+    def strategy(engine, timestamp, bars):
+        calls.append(timestamp)
+        if len(calls) == 1:
+            raise KeyError('BTCUSDT')
+        engine.stop()
+    engine.run_live(strategy, interval_seconds=0, symbols=['AAA'])
+    assert "KeyError('BTCUSDT')" in caplog.text and 'Traceback' in caplog.text
+    assert len(engine.get_results()['equity_curve']) == 2
+
+
+def test_config_names_unknown_settings_and_accepts_mode_text(tmp_path):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({'riskk': {}}))
+    with pytest.raises(ValueError, match='riskk'):
+        Config.from_file(path)
+    assert Config(mode='paper').mode is TradingMode.PAPER
+
+
+def test_exit_of_a_skipped_pair_leaves_the_other_pair_hedged():
+    engine = TradingEngine(make_config(TradingMode.BACKTEST))
+    engine.update_market_data(NOW, {s: {'close': 100.0} for s in 'ABC'})
+    for kind in (SignalType.LONG, SignalType.CLOSE_ALL):
+        for second in 'BC' if kind == SignalType.LONG else 'C':
+            engine.generate_signal('A', second, kind, z_score=-2.5, hedge_ratio=1.0)
+        engine.process_events()
+        assert set(sizes(engine)) == {'A', 'B'}
+    engine.generate_signal('A', 'B', SignalType.CLOSE_ALL, z_score=0.0, hedge_ratio=1.0)
+    engine.process_events()
+    assert sizes(engine) == {}
+
+
+def test_exit_goes_out_when_the_strategy_fails_after_it(monkeypatch):
+    monkeypatch.setattr('time.sleep', lambda s: None)
+    engine = make_engine(TradingMode.PAPER, FakeClient())
+    signal(engine, SignalType.LONG)
+
+    def strategy(engine, timestamp, bars):
+        engine.generate_signal('AAA', 'BBB', SignalType.CLOSE_ALL, z_score=0.0, hedge_ratio=1.0)
+        engine.stop()
+        raise KeyError('x')
+    engine.run_live(strategy, interval_seconds=0, symbols=['AAA', 'BBB'])
+    assert sizes(engine) == {}

@@ -364,7 +364,12 @@ class Portfolio:
         return quantity
     
     def get_performance_metrics(self) -> Dict:
-        """Calculate comprehensive performance metrics."""
+        """
+        Calculate performance metrics.
+        
+        A trade here is one closed symbol, so a pair counts as two. Trade
+        figures are net of commission, like total_return.
+        """
         if not self.equity_curve:
             return {}
         
@@ -387,12 +392,13 @@ class Portfolio:
         max_dd = np.max(drawdowns)
         
         # Win rate
-        winning_trades = [t for t in self.trades if t['realized_pnl'] > 0]
+        pnls = [t['realized_pnl'] - t['commission'] for t in self.trades]
+        winning_trades = [pnl for pnl in pnls if pnl > 0]
         win_rate = len(winning_trades) / len(self.trades) if self.trades else 0
         
         # Profit factor
-        gross_profit = sum(t['realized_pnl'] for t in self.trades if t['realized_pnl'] > 0)
-        gross_loss = abs(sum(t['realized_pnl'] for t in self.trades if t['realized_pnl'] < 0))
+        gross_profit = sum(winning_trades)
+        gross_loss = abs(sum(pnl for pnl in pnls if pnl < 0))
         profit_factor = gross_profit / gross_loss if gross_loss > 0 else float('inf')
         
         return {
@@ -410,7 +416,7 @@ class Portfolio:
             'profit_factor': profit_factor,
             'gross_profit': gross_profit,
             'gross_loss': gross_loss,
-            'avg_trade_pnl': np.mean([t['realized_pnl'] for t in self.trades]) if self.trades else 0,
+            'avg_trade_pnl': np.mean(pnls) if pnls else 0,
             'total_commission': self.total_commission,
         }
     

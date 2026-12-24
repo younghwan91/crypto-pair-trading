@@ -18,7 +18,7 @@ from quantbox.core.events import (
     OrderEvent, FillEvent, OrderSide, SignalType, EXIT_SIGNALS, create_pair_orders
 )
 from quantbox.core.portfolio import Portfolio
-from quantbox.core.timeline import build_timeline, drop_bad_bars
+from quantbox.core.timeline import bars_by_time, build_timeline, drop_bad_bars
 from quantbox.core.execution import (
     ExecutionHandler, BacktestExecutionHandler, LiveExecutionHandler,
     OrderStateUnknown, create_execution_handler
@@ -75,6 +75,7 @@ class TradingEngine:
         # Pair entries in flight, keyed by the signal that created them
         self._entries: Dict[str, Dict] = {}
         self._entering: set = set()  # their symbols
+        self._owner: Dict[str, frozenset] = {}  # symbol -> pair that opened it
         self._unclosed: Dict[str, float] = {}  # quantity a closing order left open
         self._price_time: Dict[str, datetime] = {}
         
@@ -91,14 +92,14 @@ class TradingEngine:
         self.event_queue.register_handler(EventType.MARKET, self._handle_market)
     
     def register_strategy(self, name: str, strategy):
-        """Register a trading strategy."""
+        """Name a strategy for the strategy_id of signals. It is run by your strategy_func."""
         self.strategies[name] = strategy
         if not self.active_strategy:
             self.active_strategy = name
         logger.info(f"Registered strategy: {name}")
     
     def set_active_strategy(self, name: str):
-        """Set the active trading strategy."""
+        """Choose whose name goes into the strategy_id of signals."""
         if name not in self.strategies:
             raise ValueError(f"Strategy '{name}' not registered")
         self.active_strategy = name
@@ -135,7 +136,14 @@ class TradingEngine:
         
         # Exits close what is held; they are never sized as new orders
         if event.signal_type in EXIT_SIGNALS:
-            self.close_pair_position(event.symbol1, event.symbol2)
+            # The strategy may believe it holds a pair whose entry was skipped;
+            # a leg opened for another pair must keep its hedge
+            pair = frozenset((event.symbol1, event.symbol2))
+            for symbol in (event.symbol1, event.symbol2):
+                if self._owner.get(symbol, pair) == pair:
+                    self._queue_close(symbol)
+                else:
+                    logger.warning(f"Not closing {symbol}: it belongs to another pair")
             return
         
         # Generate orders from signal
@@ -151,6 +159,8 @@ class TradingEngine:
         if orders:
             self._entries[event.event_id] = {'first': None, 'failed': False, 'ratio': 1.0}
             self._entering.update((event.symbol1, event.symbol2))
+            pair = frozenset((event.symbol1, event.symbol2))
+            self._owner.update({event.symbol1: pair, event.symbol2: pair})
         for order in orders:
             self.event_queue.put(order)
     
@@ -407,16 +417,20 @@ class TradingEngine:
             progress: Show progress bar
             
         Returns:
-            Dict with performance metrics
+            Dict with 'metrics' (a dict, see Portfolio.get_performance_metrics),
+            'equity_curve' and 'trades'. BacktestAnalyzer and the dashboard
+            expect the results of BacktestRunner, not these.
         """
         if self.config.mode != TradingMode.BACKTEST:
             raise ValueError("Engine must be in BACKTEST mode")
         
         self.is_running = True
         self.portfolio.reset()
+        self._owner.clear()
         
         data = drop_bad_bars(data)
         timestamps = build_timeline(data)
+        bars = {symbol: bars_by_time(df) for symbol, df in data.items()}
         
         logger.info(f"Starting backtest with {len(timestamps)} bars")
         
@@ -427,17 +441,7 @@ class TradingEngine:
                 break
             
             # Gather data for all symbols at this timestamp
-            bar_data = {}
-            for symbol, df in data.items():
-                if timestamp in df.index:
-                    row = df.loc[timestamp]
-                    bar_data[symbol] = {
-                        'open': row['Open'],
-                        'high': row['High'],
-                        'low': row['Low'],
-                        'close': row['Close'],
-                        'volume': row.get('Volume', 0)
-                    }
+            bar_data = {s: b[timestamp] for s, b in bars.items() if timestamp in b}
             
             # Update market data
             self.update_market_data(timestamp, bar_data)
@@ -503,16 +507,20 @@ class TradingEngine:
                     self.update_market_data(datetime.now(timezone.utc), bar_data)
                     
                     # Run strategy
-                    strategy_func(self, datetime.now(timezone.utc), bar_data)
+                    try:
+                        strategy_func(self, datetime.now(timezone.utc), bar_data)
+                    except Exception as e:
+                        logger.exception(f"Strategy failed: {e!r}")
                     
-                    # Process events
+                    # Process events, also after a failure: exits must go out
                     self.process_events()
+                    self.portfolio.record_snapshot()
                     
                     # Wait for next interval
                     time.sleep(interval_seconds)
                     
                 except Exception as e:
-                    logger.error(f"Error in live trading loop: {e}")
+                    logger.exception(f"Error in live trading loop: {e!r}")
                     time.sleep(10)
                     
         except KeyboardInterrupt:
