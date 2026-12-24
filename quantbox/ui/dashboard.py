@@ -270,12 +270,14 @@ def main():
     
     parser = argparse.ArgumentParser(description="QuantBox Dashboard")
     parser.add_argument("--port", type=int, default=8501, help="Port to run on")
+    parser.add_argument("--host", default="localhost",
+                        help="Address to listen on; there is no login, so keep it local")
     parser.add_argument("--results", type=str, help="Pickled results; only open files you trust")
     args = parser.parse_args()
     
     command = [
         sys.executable, "-m", "streamlit", "run", __file__,
-        "--server.port", str(args.port)
+        "--server.port", str(args.port), "--server.address", args.host
     ]
     if args.results:
         command += ["--", args.results]

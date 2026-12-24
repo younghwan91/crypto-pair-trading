@@ -60,3 +60,15 @@ def test_dashboard_run_button_runs_a_backtest():
     app = run_app("data")
     app.button[0].click().run()
     assert not app.exception and len(app.metric) == 6
+
+
+def test_dashboard_command_listens_locally_by_default(monkeypatch):
+    from quantbox.ui import dashboard
+
+    commands = []
+    monkeypatch.setattr("subprocess.run", lambda cmd: commands.append(cmd) or type("R", (), {"returncode": 0}))
+    monkeypatch.setattr("sys.argv", ["dashboard", "--results", "r.pkl"])
+    with pytest.raises(SystemExit):
+        dashboard.main()
+    assert commands[0][commands[0].index("--server.address") + 1] == "localhost"
+    assert commands[0][-2:] == ["--", "r.pkl"]
