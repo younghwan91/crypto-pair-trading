@@ -8,7 +8,7 @@ use the offline demo on synthetic data instead:
     uv run python -m quantbox.examples.offline_demo
 
 This script demonstrates:
-1. Data download and caching
+1. Data download
 2. Pair selection with filters
 3. Backtesting
 4. Parameter optimization
@@ -16,7 +16,7 @@ This script demonstrates:
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # Setup logging
 logging.basicConfig(
@@ -26,27 +26,33 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def load_market_data(symbols, days):
+    """Hourly futures bars up to now. Public data: no API key needed."""
+    from binance.client import Client
+    from quantbox import Config, DataDownloader
+    
+    downloader = DataDownloader(Client(ping=False), Config())
+    end = datetime.now(timezone.utc)
+    data = downloader.download_multiple(symbols, '1h', end - timedelta(days=days), end)
+    if len(data) < 2:
+        raise RuntimeError("Need at least two symbols; see the download errors above")
+    return data
+
+
 def example_basic_backtest():
     """Basic backtest example."""
     from quantbox import BacktestRunner, PairTradingStrategy
     from quantbox.backtest.runner import BacktestConfig
-    from quantbox.data import DataDownloader
     
     logger.info("=" * 60)
     logger.info("Example 1: Basic Backtest")
     logger.info("=" * 60)
     
     # Download data
-    downloader = DataDownloader()
-    
     symbols = ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT']
     logger.info(f"Downloading data for {symbols}")
     
-    data = downloader.download_multiple(
-        symbols=symbols,
-        timeframe='1h',
-        days=60
-    )
+    data = load_market_data(symbols, days=60)
     
     logger.info(f"Downloaded {len(data)} symbols")
     
@@ -83,27 +89,21 @@ def example_with_filters():
         HalfLifeFilter,
         HurstFilter
     )
-    from quantbox.data import DataDownloader
     
     logger.info("=" * 60)
     logger.info("Example 2: Pair Selection with Filters")
     logger.info("=" * 60)
     
     # Download data
-    downloader = DataDownloader()
     symbols = ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'ADAUSDT', 'XRPUSDT']
     
-    data = downloader.download_multiple(
-        symbols=symbols,
-        timeframe='1h',
-        days=30
-    )
+    data = load_market_data(symbols, days=30)
     
     # Create filter pipeline
     pipeline = FilterPipeline([
         CorrelationFilter(min_correlation=0.6, max_correlation=0.98),
         CointegrationFilter(max_pvalue=0.1),
-        HalfLifeFilter(min_halflife=3, max_halflife=60),
+        HalfLifeFilter(min_half_life=3, max_half_life=60),
         HurstFilter(max_hurst=0.5),  # Mean-reverting
     ])
     
@@ -113,7 +113,7 @@ def example_with_filters():
     
     logger.info(f"\nFound {len(candidates)} candidate pairs:")
     for c in candidates[:5]:  # Top 5
-        logger.info(f"  {c.symbol1}/{c.symbol2} - Score: {c.score:.4f}")
+        logger.info(f"  {c.symbol1}/{c.symbol2} - Score: {c.combined_score:.4f}")
     
     # Get tradeable pairs
     tradeable = selector.select_tradeable_pairs(
@@ -133,19 +133,13 @@ def example_optimization():
         DifferentialEvolutionOptimizer,
         SharpeObjective
     )
-    from quantbox.data import DataDownloader
     
     logger.info("=" * 60)
     logger.info("Example 3: Parameter Optimization")
     logger.info("=" * 60)
     
     # Download data
-    downloader = DataDownloader()
-    data = downloader.download_multiple(
-        symbols=['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT'],
-        timeframe='1h',
-        days=60
-    )
+    data = load_market_data(['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT'], days=60)
     
     # Define parameter bounds
     param_bounds = {
@@ -166,7 +160,7 @@ def example_optimization():
     logger.info("Running optimization...")
     result = optimizer.optimize(data)
     
-    logger.info(f"\nBest Parameters:")
+    logger.info("\nBest Parameters:")
     for k, v in result.best_params.items():
         logger.info(f"  {k}: {v:.4f}")
     logger.info(f"\nBest Sharpe Ratio: {result.best_score:.4f}")
@@ -177,19 +171,13 @@ def example_optimization():
 def example_walk_forward():
     """Walk-forward analysis example."""
     from quantbox.backtest import WalkForwardAnalysis
-    from quantbox.data import DataDownloader
     
     logger.info("=" * 60)
     logger.info("Example 4: Walk-Forward Analysis")
     logger.info("=" * 60)
     
     # Download data
-    downloader = DataDownloader()
-    data = downloader.download_multiple(
-        symbols=['BTCUSDT', 'ETHUSDT', 'BNBUSDT'],
-        timeframe='1h',
-        days=90
-    )
+    data = load_market_data(['BTCUSDT', 'ETHUSDT', 'BNBUSDT'], days=90)
     
     # Setup walk-forward
     wfa = WalkForwardAnalysis(
@@ -210,7 +198,7 @@ def example_walk_forward():
     )
     
     summary = results.get('summary', {})
-    logger.info(f"\nWalk-Forward Summary:")
+    logger.info("\nWalk-Forward Summary:")
     logger.info(f"  Windows: {summary.get('num_windows', 0)}")
     logger.info(f"  Avg Test Return: {summary.get('avg_test_return', 0):.2f}%")
     logger.info(f"  Avg Efficiency: {summary.get('avg_efficiency', 0):.2f}")
@@ -272,7 +260,7 @@ def main():
         
     except ImportError as e:
         logger.error(f"Missing dependency: {e}")
-        logger.info("Install dependencies with: pip install -e .[all]")
+        logger.info("Install dependencies with: uv sync")
     except Exception as e:
         logger.error(f"Error running examples: {e}")
         raise

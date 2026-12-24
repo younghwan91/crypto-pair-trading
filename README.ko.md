@@ -39,13 +39,14 @@ Backtest (synthetic data, fees + slippage included):
 Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 ```
 
-합성 데이터 결과([offline_demo.py](quantbox/examples/offline_demo.py))이므로 엔진이 정상 동작한다는 확인일 뿐, 전략 수익성을 뜻하지 않습니다. `synthetic_market()`을 `DataDownloader`의 바이낸스 데이터로 바꾸는 방법은 [basic_usage.py](quantbox/examples/basic_usage.py)에서 확인할 수 있습니다. 실거래(`TradingMode.LIVE`)에서는 `.env.example`을 `.env`로 복사한 뒤 `BINANCE_API_KEY`와 `BINANCE_API_SECRET`을 설정합니다. 이 레포는 PyPI에 배포하지 않으므로 위 명령으로 소스에서 설치합니다.
+합성 데이터 결과([offline_demo.py](quantbox/examples/offline_demo.py))이므로 엔진이 정상 동작한다는 확인일 뿐, 전략 수익성을 뜻하지 않습니다. `synthetic_market()`을 `DataDownloader`의 바이낸스 데이터로 바꾸는 방법은 [basic_usage.py](quantbox/examples/basic_usage.py)에서 확인할 수 있습니다. 실거래(`TradingMode.LIVE`)에서는 `.env.example`을 `.env`로 복사해 값을 채운 뒤 `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `BINANCE_TESTNET`을 환경변수로 내보냅니다. `.env`는 자동으로 읽지 않으며, `BINANCE_TESTNET`이 없으면 실서버를 뜻합니다. 이 레포는 PyPI에 배포하지 않으므로 위와 같이 복제한 뒤 레포 루트에서 스크립트를 실행합니다.
 
 ## 주요 기능
 
-- **이벤트 기반 일체형 엔진**: `MarketData → Signal → Order → Fill → Position` 파이프라인이 백테스트·페이퍼·실거래(`TradingMode`)에서 동일하게 동작합니다.
+- **이벤트 기반 엔진**: `TradingEngine`이 백테스트·페이퍼·실거래(`TradingMode`)에서 같은 `Market → Signal → Order → Fill → Position` 파이프라인을 실행합니다.
+- **리서치용 백테스터**: 데모와 최적화가 쓰는 `BacktestRunner`는 구간별 페어 선정을 빠르게 모의하는 별도 구현입니다. `TradingEngine`의 주문 경로와 리스크 한도는 검증하지 않습니다.
 - **다단계 페어 필터링**: 상관계수, 공적분(Cointegration), Half-Life, Hurst 지수, ADF 정상성, 거래량 필터를 `FilterPipeline`으로 조합합니다.
-- **Numba JIT 가속 & 비용 모델**: Rolling Z-Score, Half-Life, Hurst, OLS 헤지 비율을 Numba로 20~30배 가속하고 바이낸스 선물 수수료와 슬리피지를 반영합니다.
+- **Numba 유틸리티 & 비용 모델**: Rolling Z-Score, Half-Life, Hurst, OLS 헤지 비율 함수를 Numba로 컴파일해 제공하고, 바이낸스 선물 수수료·슬리피지·펀딩 비용 모델을 포함합니다.
 - **Walk-Forward & 최적화**: Grid Search, Differential Evolution, 민감도 분석 및 Out-of-Sample 검증을 내장합니다.
 
 ## 모듈 구성
@@ -53,10 +54,10 @@ Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 | 모듈 | 역할 | 핵심 클래스 / 함수 |
 |---|---|---|
 | `quantbox.core` | 설정, 이벤트, 포트폴리오, 주문 실행 | `Config`, `Portfolio`, `SignalEvent`, `BacktestExecutionHandler`, `LiveExecutionHandler` |
-| `quantbox.data` | 바이낸스 데이터 수집 및 2단계 캐시 | `BinanceDataLoader`, `DataCache`, `CacheConfig` |
+| `quantbox.data` | 바이낸스 데이터 수집 및 2단계 캐시 | `DataDownloader`, `DataCache` |
 | `quantbox.strategy` | 페어 필터링 및 Z-Score 전략 | `FilterPipeline`, `PairTradingStrategy` |
 | `quantbox.backtest` | 백테스트 실행, 성과 지표, WFA | `BacktestRunner`, `calculate_metrics`, `WalkForwardAnalysis` |
-| `quantbox.optimization` | 파라미터 최적화 및 민감도 분석 | `GridSearchOptimizer`, `DifferentialEvolutionOptimizer`, `SensitivityAnalysis` |
+| `quantbox.optimization` | 파라미터 최적화 및 민감도 분석 | `GridSearchOptimizer`, `DifferentialEvolutionOptimizer`, `SensitivityAnalyzer` |
 | `quantbox.utils` | Numba JIT 연산 및 거래 비용 모델 | `calculate_rolling_zscore`, `ols_hedge_ratio`, `TransactionCosts` |
 
 모듈별 설정 옵션과 상세 예제는 [모듈별 상세 가이드](docs/guide.ko.md#모듈별-상세-가이드)에서 확인할 수 있습니다.
@@ -78,7 +79,7 @@ Return: 0.08% | Sharpe: 3.35 | Max DD: 0.02% | Win Rate: 100.0% | Trades: 1
 
 ## 기여
 
-이슈와 PR을 환영합니다. PR을 열기 전에 `uv run --with pytest python -m pytest tests -q`로 테스트를 실행하시기 바랍니다.
+이슈와 PR을 환영합니다. PR을 열기 전에 `uv run pytest tests -q`로 테스트를 실행하시기 바랍니다.
 
 ## 같은 저자의 도구
 

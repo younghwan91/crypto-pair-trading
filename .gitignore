@@ -5,6 +5,8 @@
 temp
 *.log
 *.json
+*.pkl
+/reports/
 # Python cache
 __pycache__/
 *.pyc

@@ -370,7 +370,8 @@ class BayesianOptimizer(ParameterOptimizer):
     """
     Bayesian optimization using Gaussian Process surrogate model.
     
-    Efficient for expensive objective functions.
+    Efficient for expensive objective functions. Needs scikit-learn, which is
+    not a dependency of this project; without it the search is random.
     """
     
     def __init__(
