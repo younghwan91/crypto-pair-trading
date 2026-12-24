@@ -401,7 +401,7 @@ def robustness_test(
         'min_score': np.min(valid_scores),
         'max_score': np.max(valid_scores),
         'positive_ratio': np.mean(valid_scores > 0),
-        'consistency': 1 - (np.std(valid_scores) / (np.mean(valid_scores) + 1e-8)),
+        'consistency': 1 - (np.std(valid_scores) / (abs(np.mean(valid_scores)) + 1e-8)),
         'n_samples': n_samples,
         'perturbation_pct': perturbation_pct
     }

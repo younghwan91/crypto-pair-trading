@@ -438,7 +438,7 @@ def kelly_criterion(
     Returns:
         Fraction of capital to risk
     """
-    if avg_loss < 1e-10:
+    if avg_loss < 1e-10 or avg_win < 1e-10:
         return 0.0
     
     win_loss_ratio = avg_win / avg_loss

@@ -298,7 +298,7 @@ class DataPreprocessor:
         ]
         
         poly = np.polyfit(np.log(lags), np.log(tau), 1)
-        return poly[0] / 2.0
+        return poly[0]  # std of lagged differences grows as lag^H
     
     def process_pair(
         self,

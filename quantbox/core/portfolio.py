@@ -14,6 +14,7 @@ from collections import defaultdict
 from quantbox.core.events import (
     FillEvent, PositionEvent, OrderSide, EventType
 )
+from quantbox.core.timeline import infer_periods_per_year
 
 
 @dataclass
@@ -377,8 +378,8 @@ class Portfolio:
         # Risk metrics
         sharpe_ratio = 0.0
         if len(returns) > 1 and np.std(returns) > 0:
-            # Annualize assuming daily snapshots
-            sharpe_ratio = np.mean(returns) / np.std(returns) * np.sqrt(252)
+            periods = infer_periods_per_year([snap.timestamp for snap in self.equity_curve])
+            sharpe_ratio = np.mean(returns) / np.std(returns) * np.sqrt(periods)
         
         # Drawdown
         peak = np.maximum.accumulate(equity)

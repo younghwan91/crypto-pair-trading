@@ -62,12 +62,14 @@ class ParameterOptimizer(ABC):
         self.param_bounds = param_bounds
         self.objective_func = objective_func or self._default_objective
         self.maximize = maximize
-        
-        # Results tracking
+        self._reset()
+    
+    def _reset(self):
+        """Start a run without results from an earlier one."""
         self.all_params: List[Dict] = []
         self.all_scores: List[float] = []
         self.best_params: Dict = None
-        self.best_score: float = float('-inf') if maximize else float('inf')
+        self.best_score: float = float('-inf') if self.maximize else float('inf')
         self.best_metrics: PerformanceMetrics = None
     
     @abstractmethod
@@ -152,6 +154,8 @@ class GridSearchOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run grid search optimization."""
+        self._reset()
+
         
         # Generate parameter grid
         param_names = list(self.param_bounds.keys())
@@ -213,6 +217,8 @@ class RandomSearchOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run random search optimization."""
+        self._reset()
+
         
         logger.info(f"Random search: {self.n_iterations} iterations")
         
@@ -259,6 +265,8 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
         seed: int = None
     ):
         super().__init__(param_bounds, objective_func, maximize)
+        if population_size < 4:
+            raise ValueError("population_size must be at least 4 (one target, three donors)")
         self.population_size = population_size
         self.max_iterations = max_iterations
         self.mutation = mutation
@@ -274,6 +282,8 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run differential evolution optimization."""
+        self._reset()
+        self.convergence_history = []
         
         param_names = list(self.param_bounds.keys())
         n_dims = len(param_names)
@@ -373,6 +383,7 @@ class BayesianOptimizer(ParameterOptimizer):
         self.n_iterations = n_iterations
         self.n_initial = n_initial
         self.exploration_weight = exploration_weight
+        self.seed = seed
         self.rng = np.random.default_rng(seed)
         
         self.X_observed = []
@@ -385,6 +396,8 @@ class BayesianOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run Bayesian optimization."""
+        self._reset()
+        self.X_observed, self.y_observed = [], []
         
         try:
             from sklearn.gaussian_process import GaussianProcessRegressor
@@ -393,7 +406,7 @@ class BayesianOptimizer(ParameterOptimizer):
             logger.warning("sklearn not available, falling back to random search")
             fallback = RandomSearchOptimizer(
                 self.param_bounds, self.n_iterations, 
-                self.objective_func, self.maximize
+                self.objective_func, self.maximize, self.seed
             )
             return fallback.optimize(data, progress)
         
@@ -433,6 +446,9 @@ class BayesianOptimizer(ParameterOptimizer):
         for _ in iterator:
             X = np.array(self.X_observed)
             y = np.array(self.y_observed)
+            # A failed evaluation scores -inf, which a GP cannot fit
+            finite = np.isfinite(y)
+            y[~finite] = y[finite].min() if finite.any() else 0.0
             
             # Fit GP
             gp.fit(X, y)

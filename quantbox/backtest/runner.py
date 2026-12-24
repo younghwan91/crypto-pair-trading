@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from tqdm import tqdm
 
 from quantbox.core.config import Config
-from quantbox.core.engine import TradingEngine
+from quantbox.core.timeline import build_timeline, infer_periods_per_year
 from quantbox.core.events import SignalType, SignalEvent
 from quantbox.strategy.pair_strategy import PairTradingStrategy
+from quantbox.strategy.filters import create_default_pipeline
 from quantbox.strategy.pair_selector import PairSelector, PairCandidate
 
 
@@ -30,7 +31,7 @@ class BacktestConfig:
     # Window settings
     formation_periods: int = 240
     trading_periods: int = 24
-    window_shift: int = 24  # Bars to shift between windows
+    window_shift: Optional[int] = None  # Bars between windows (default: trading_periods)
     
     # Strategy parameters
     entry_zscore: float = 2.0
@@ -42,6 +43,22 @@ class BacktestConfig:
     max_pairs_per_window: int = 10
     min_correlation: float = 0.5
     max_cointegration_pvalue: float = 0.05
+    
+    def __post_init__(self):
+        if self.window_shift is None:
+            self.window_shift = self.trading_periods
+        # Optimizers sample floats; bar and pair counts must be integers
+        for name in ('formation_periods', 'trading_periods', 'window_shift',
+                     'max_holding_periods', 'max_pairs_per_window'):
+            value = int(round(getattr(self, name)))
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1, got {value}")
+            setattr(self, name, value)
+        if self.window_shift < self.trading_periods:
+            raise ValueError(
+                "window_shift must not be smaller than trading_periods: overlapping "
+                "trading windows would hold and count the same bars twice"
+            )
 
 
 @dataclass
@@ -100,7 +117,8 @@ class BacktestRunner:
         
         Args:
             data: Dict of symbol -> OHLCV DataFrame
-            pair_selector: Pair selection logic
+            pair_selector: Pair selection logic (default: the default filters
+                with the correlation and cointegration limits of the config)
             strategy: Trading strategy
             progress: Show progress bar
             
@@ -110,6 +128,7 @@ class BacktestRunner:
         # Initialize
         self.trades = []
         self.equity_curve = []
+        self.pair_performance = {}
         self.current_capital = self.config.initial_capital
         self.peak_capital = self.config.initial_capital
         
@@ -122,9 +141,11 @@ class BacktestRunner:
                 'max_holding_periods': self.config.max_holding_periods,
             })
         
-        # Get common timestamps
-        first_df = next(iter(data.values()))
-        timestamps = first_df.index.tolist()
+        if pair_selector is None:
+            pair_selector = self._default_selector()
+        
+        timestamps = build_timeline(data)
+        self._periods_per_year = infer_periods_per_year(timestamps)
         
         # Generate windows
         windows = self._generate_windows(timestamps)
@@ -143,6 +164,16 @@ class BacktestRunner:
         results = self._compile_results()
         
         return results
+    
+    def _default_selector(self) -> PairSelector:
+        """Default filters with the limits of this config."""
+        pipeline = create_default_pipeline()
+        for f in pipeline.filters:
+            if f.name == 'correlation':
+                f.min_correlation = self.config.min_correlation
+            elif f.name == 'cointegration':
+                f.max_pvalue = self.config.max_cointegration_pvalue
+        return PairSelector(filter_pipeline=pipeline)
     
     def _generate_windows(
         self,
@@ -188,21 +219,25 @@ class BacktestRunner:
         }
         
         # Select pairs for this window
-        if pair_selector:
-            candidates = pair_selector.select_pairs(formation_data, progress=False)
-            tradeable = pair_selector.select_tradeable_pairs(
-                candidates,
-                min_z_score=self.config.entry_zscore,
-                max_z_score=5.0
-            )
-        else:
-            # Use all valid pairs
-            tradeable = []
+        candidates = pair_selector.select_pairs(formation_data, progress=False)
+        tradeable = pair_selector.select_tradeable_pairs(
+            candidates,
+            min_z_score=self.config.entry_zscore,
+            max_z_score=5.0
+        )
         
         # Limit pairs
         pairs_to_trade = tradeable[:self.config.max_pairs_per_window]
         
+        trading_data = {
+            symbol: df.loc[trade_start:trade_end]
+            for symbol, df in data.items()
+        }
+        
         if not pairs_to_trade:
+            # Idle time is part of the track record: record flat equity
+            for timestamp in build_timeline(trading_data):
+                self._update_equity(timestamp, {}, {})
             return
         
         # Initialize strategy with pairs
@@ -213,11 +248,6 @@ class BacktestRunner:
                 strategy.add_pair(candidate, formation_data[s1], formation_data[s2])
         
         # Simulate trading period
-        trading_data = {
-            symbol: df.loc[trade_start:trade_end]
-            for symbol, df in data.items()
-        }
-        
         self._simulate_trading(
             trading_data, strategy, pairs_to_trade
         )
@@ -230,14 +260,17 @@ class BacktestRunner:
     ):
         """Simulate trading for a period."""
         
-        # Get timestamps
-        first_df = next(iter(data.values()))
-        timestamps = first_df.index.tolist()
+        timestamps = build_timeline(data)
         
         # Track positions
         positions: Dict[Tuple, Dict] = {}  # pair -> position info
         
+        # Last bar seen per symbol: positions stay valued through data gaps
+        last_bars: Dict[str, Dict] = {}
+        
         for timestamp in timestamps:
+            is_last_bar = timestamp == timestamps[-1]
+            
             # Prepare bar data
             bar_data = {}
             for symbol, df in data.items():
@@ -250,24 +283,31 @@ class BacktestRunner:
                         'close': row['Close'],
                         'volume': row.get('Volume', 0)
                     }
+            last_bars.update(bar_data)
             
-            # Get strategy signal
-            signal = strategy.on_bar(timestamp, bar_data)
+            for pos in positions.values():
+                if pos['is_open']:
+                    pos['bars_held'] += 1
             
-            if signal:
-                self._process_signal(
-                    signal, timestamp, bar_data, positions
-                )
+            # Get strategy signals: a list, or a single dict / None
+            signals = strategy.on_bar(timestamp, bar_data) or []
+            if isinstance(signals, dict):
+                signals = [signals]
+            
+            for signal in signals:
+                if is_last_bar and signal['type'] != SignalType.CLOSE_ALL:
+                    continue  # would be closed on this same bar, for a sure loss
+                self._process_signal(signal, timestamp, last_bars, positions)
+            
+            if is_last_bar:
+                # Close before the last equity point, so it includes the result
+                for pair, pos in positions.items():
+                    if pos['is_open']:
+                        self._close_position(pair, pos, timestamp, last_bars, "end_of_window")
+                        pos['is_open'] = False
             
             # Update equity
-            self._update_equity(timestamp, bar_data, positions)
-        
-        # Close any remaining positions at end
-        for pair, pos in list(positions.items()):
-            if pos['is_open']:
-                self._close_position(
-                    pair, pos, timestamps[-1], bar_data, "end_of_window"
-                )
+            self._update_equity(timestamp, last_bars, positions)
     
     def _process_signal(
         self,
@@ -289,6 +329,8 @@ class BacktestRunner:
                 
                 # Calculate position size
                 capital_per_pair = self.current_capital / self.config.max_pairs_per_window
+                entry_cost = self._transaction_cost(capital_per_pair)
+                self.current_capital -= entry_cost
                 
                 positions[pair] = {
                     'is_open': True,
@@ -299,6 +341,7 @@ class BacktestRunner:
                     'entry_price2': price2,
                     'hedge_ratio': signal['hedge_ratio'],
                     'capital': capital_per_pair,
+                    'entry_cost': entry_cost,
                     'bars_held': 0
                 }
                 
@@ -310,6 +353,24 @@ class BacktestRunner:
                     signal.get('reason', 'signal')
                 )
                 positions[pair]['is_open'] = False
+    
+    def _transaction_cost(self, capital: float) -> float:
+        """Fee and slippage for trading both legs once (their notionals sum to capital)."""
+        return (self.config.trading_fee + self.config.slippage) * capital
+    
+    @staticmethod
+    def _gross_pnl(position: Dict, price1: float, price2: float) -> float:
+        """
+        PnL before costs. As in create_pair_orders, the capital is split over
+        both legs: 1 / (1 + |h|) in symbol1 and the rest in symbol2.
+        """
+        hedge_ratio = position['hedge_ratio']
+        spread_change = (
+            np.log(price1 / position['entry_price1'])
+            - hedge_ratio * np.log(price2 / position['entry_price2'])
+        )
+        leg1_notional = position['capital'] / (1 + abs(hedge_ratio))
+        return position['signal'] * spread_change * leg1_notional
     
     def _close_position(
         self,
@@ -328,16 +389,11 @@ class BacktestRunner:
         # Calculate spread change
         entry_spread = np.log(position['entry_price1']) - position['hedge_ratio'] * np.log(position['entry_price2'])
         exit_spread = np.log(exit_price1) - position['hedge_ratio'] * np.log(exit_price2)
-        spread_change = exit_spread - entry_spread
         
-        # Calculate PnL (simplified)
         signal = position['signal']
-        gross_pnl = signal * spread_change * position['capital']
-        
-        # Subtract fees
-        fee = 2 * self.config.trading_fee * position['capital']  # Entry + exit
-        slippage = 2 * self.config.slippage * position['capital']
-        net_pnl = gross_pnl - fee - slippage
+        exit_cost = self._transaction_cost(position['capital'])
+        exit_pnl = self._gross_pnl(position, exit_price1, exit_price2) - exit_cost
+        net_pnl = exit_pnl - position['entry_cost']
         
         pnl_pct = net_pnl / position['capital'] if position['capital'] > 0 else 0
         
@@ -360,9 +416,8 @@ class BacktestRunner:
         
         self.trades.append(trade)
         
-        # Update capital
-        self.current_capital += net_pnl
-        self.peak_capital = max(self.peak_capital, self.current_capital)
+        # Update capital (the entry cost was paid on entry)
+        self.current_capital += exit_pnl
         
         # Track pair performance
         if pair not in self.pair_performance:
@@ -383,16 +438,12 @@ class BacktestRunner:
             if pos.get('is_open', False):
                 s1, s2 = pair
                 if s1 in bar_data and s2 in bar_data:
-                    current_price1 = bar_data[s1]['close']
-                    current_price2 = bar_data[s2]['close']
-                    
-                    entry_spread = np.log(pos['entry_price1']) - pos['hedge_ratio'] * np.log(pos['entry_price2'])
-                    current_spread = np.log(current_price1) - pos['hedge_ratio'] * np.log(current_price2)
-                    
-                    spread_change = current_spread - entry_spread
-                    unrealized_pnl += pos['signal'] * spread_change * pos['capital']
+                    unrealized_pnl += self._gross_pnl(
+                        pos, bar_data[s1]['close'], bar_data[s2]['close']
+                    )
         
         total_equity = self.current_capital + unrealized_pnl
+        self.peak_capital = max(self.peak_capital, total_equity)
         
         self.equity_curve.append({
             'timestamp': timestamp,
@@ -433,7 +484,8 @@ class BacktestRunner:
         metrics = calculate_metrics(
             equity_curve=equity_df,
             trades=self.trades,
-            initial_capital=self.config.initial_capital
+            initial_capital=self.config.initial_capital,
+            periods_per_year=self._periods_per_year
         )
         
         return {
