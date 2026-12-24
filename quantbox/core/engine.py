@@ -5,6 +5,7 @@ Provides unified interface for both backtesting and live trading.
 """
 
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Callable, Any
 import pandas as pd
@@ -19,7 +20,7 @@ from quantbox.core.events import (
 from quantbox.core.portfolio import Portfolio
 from quantbox.core.execution import (
     ExecutionHandler, BacktestExecutionHandler, LiveExecutionHandler,
-    create_execution_handler
+    OrderStateUnknown, create_execution_handler
 )
 
 
@@ -70,9 +71,13 @@ class TradingEngine:
         # State
         self.is_running = False
         
+        self.halted = False
+        
         # Pair entries in flight, keyed by the signal that created them
-        self._first_leg_fills: Dict[str, FillEvent] = {}
-        self._failed_pairs: set = set()
+        self._entries: Dict[str, Dict] = {}
+        self._entering: set = set()  # their symbols
+        self._unclosed: set = set()  # symbols whose closing order failed
+        self._price_time: Dict[str, datetime] = {}
         
         # Register event handlers
         self._setup_event_handlers()
@@ -123,9 +128,7 @@ class TradingEngine:
             f"z-score: {event.z_score:.3f}"
         )
         
-        # Execute callbacks
-        for callback in self._on_signal_callbacks:
-            callback(event)
+        self._run_callbacks(self._on_signal_callbacks, event)
         
         # Check if we should act on signal
         if not self._validate_signal(event):
@@ -139,6 +142,16 @@ class TradingEngine:
         # Generate orders from signal
         orders = self._generate_orders_from_signal(event)
         
+        # Check both legs first: opening one that cannot be hedged only costs fees
+        for order in orders:
+            valid, message = self.execution.check_order(order)
+            if not valid:
+                logger.error(f"Skipping {event.symbol1}/{event.symbol2}: {order.symbol}: {message}")
+                return
+        
+        if orders:
+            self._entries[event.event_id] = {'first': None, 'failed': False, 'ratio': 1.0}
+            self._entering.update((event.symbol1, event.symbol2))
         for order in orders:
             self.event_queue.put(order)
     
@@ -148,6 +161,10 @@ class TradingEngine:
         # drawdown limit, which would trap a losing position.
         if signal.signal_type in self.EXIT_SIGNALS:
             return True
+        
+        if self.halted or self._entering & {signal.symbol1, signal.symbol2}:
+            logger.debug("Halted or already entering, skipping signal")
+            return False
         
         # Check position limits
         if self.portfolio.has_position(signal.symbol1) or \
@@ -172,6 +189,11 @@ class TradingEngine:
             logger.error("Invalid prices for order generation")
             return []
         
+        for symbol in (signal.symbol1, signal.symbol2):
+            if self._price_time.get(symbol) != self.current_time:
+                logger.error(f"No current price for {symbol}, skipping entry")
+                return []
+        
         if not np.isfinite(signal.hedge_ratio) or signal.hedge_ratio == 0:
             logger.error(f"Invalid hedge ratio for order generation: {signal.hedge_ratio}")
             return []
@@ -192,44 +214,75 @@ class TradingEngine:
     
     def _handle_order(self, event: OrderEvent):
         """Handle order event."""
-        logger.debug(f"Order: {event.side.value} {event.quantity:.6f} {event.symbol}")
-        
-        pair_id = event.parent_order_id if event.is_pair_order else None
-        if pair_id and pair_id in self._failed_pairs:
-            logger.error(f"Skipping {event.symbol}: the other leg was not filled")
-            self._failed_pairs.discard(pair_id)
+        if self.halted:
+            logger.error(f"Halted, not sending {event.side.value} {event.quantity:.6f} {event.symbol}")
             return
         
-        # Execute order
-        fill = self.execution.execute_order(event)
+        if event.reduce_only:
+            # Never more than what is held: a repeated exit must not flip it
+            held = self.portfolio.get_position_size(event.symbol)
+            if held == 0 or (held > 0) == (event.side == OrderSide.BUY):
+                return
+            event = replace(event, quantity=min(event.quantity, abs(held)))
+        
+        entry = self._entries.get(event.parent_order_id) if event.is_pair_order else None
+        if entry is not None:
+            if entry['failed']:
+                logger.error(f"Skipping {event.symbol}: the other leg was not filled")
+                return
+            # Hedge what the first leg really filled
+            event = replace(event, quantity=event.quantity * entry['ratio'])
+        
+        logger.debug(f"Order: {event.side.value} {event.quantity:.6f} {event.symbol}")
+        try:
+            fill = self.execution.execute_order(event)
+        except OrderStateUnknown as e:
+            self.halt(str(e))
+            return
         
         if fill:
-            self.event_queue.put(fill)
-            if pair_id:
-                if pair_id in self._first_leg_fills:
-                    del self._first_leg_fills[pair_id]  # both legs are on
-                else:
-                    self._first_leg_fills[pair_id] = fill
-        elif pair_id:
-            self._handle_failed_leg(event, pair_id)
-    
-    def _handle_failed_leg(self, order: OrderEvent, pair_id: str):
-        """Never keep one leg of a pair without its hedge."""
-        first = self._first_leg_fills.pop(pair_id, None)
-        if first is None:
-            # First leg failed: do not send the second one
-            self._failed_pairs.add(pair_id)
-            return
+            # Book it now: later orders in the queue depend on the position
+            self.event_queue.process(fill)
         
-        logger.error(
-            f"{order.symbol} leg not filled; unwinding {first.fill_quantity} {first.symbol}"
-        )
-        self.event_queue.put(OrderEvent(
-            symbol=first.symbol,
-            side=OrderSide.SELL if first.side == OrderSide.BUY else OrderSide.BUY,
-            quantity=first.fill_quantity,
-            reduce_only=True
-        ))
+        if entry is not None:
+            self._settle_leg(event, fill, entry)
+        elif fill is None and event.reduce_only:
+            held = abs(self.portfolio.get_position_size(event.symbol))
+            if event.quantity >= held * 0.999:
+                logger.error(f"{event.symbol} is still open; closing is retried on the next bar")
+                self._unclosed.add(event.symbol)
+    
+    def _settle_leg(self, order: OrderEvent, fill: Optional[FillEvent], entry: Dict):
+        """Keep both legs of an entry in proportion, also after partial fills."""
+        requested = self.execution.round_quantity(order.quantity, order.symbol)
+        filled = min(1.0, fill.fill_quantity / requested) if fill else 0.0
+        
+        if entry['first'] is None:
+            entry['first'] = fill
+            entry['failed'] = fill is None
+            entry['ratio'] = fill.fill_quantity / order.quantity if fill else 0.0
+        elif filled < 1.0:
+            first = entry['first']
+            logger.error(
+                f"{order.symbol} leg filled {filled:.0%}; unwinding the unhedged part of {first.symbol}"
+            )
+            self.event_queue.put(OrderEvent(
+                symbol=first.symbol,
+                side=OrderSide.SELL if first.side == OrderSide.BUY else OrderSide.BUY,
+                quantity=first.fill_quantity * (1 - filled),
+                reduce_only=True
+            ))
+    
+    def halt(self, reason: str):
+        """Stop trading because the real position is no longer known."""
+        self.halted = True
+        self.is_running = False
+        logger.critical(f"Trading halted: {reason}. Book: {self._describe_positions()}")
+    
+    def _describe_positions(self) -> str:
+        return ", ".join(
+            f"{symbol} {pos.quantity:g}" for symbol, pos in self.portfolio.positions.items()
+        ) or "no positions"
     
     def _handle_fill(self, event: FillEvent):
         """Handle fill event."""
@@ -241,9 +294,17 @@ class TradingEngine:
         # Update portfolio
         self.portfolio.process_fill(event)
         
-        # Execute callbacks
-        for callback in self._on_fill_callbacks:
-            callback(event)
+        self._run_callbacks(self._on_fill_callbacks, event)
+    
+    def _run_callbacks(self, callbacks: List[Callable], *args):
+        """While trading, a broken callback must not swallow an exit."""
+        for callback in callbacks:
+            try:
+                callback(*args)
+            except Exception:
+                if self.config.mode == TradingMode.BACKTEST:
+                    raise
+                logger.exception("Callback failed")
     
     def update_market_data(
         self,
@@ -263,6 +324,7 @@ class TradingEngine:
         # Update prices
         for symbol, ohlcv in data.items():
             self.current_prices[symbol] = ohlcv['close']
+            self._price_time[symbol] = timestamp
             
             # Create market event
             market_event = MarketEvent(
@@ -284,13 +346,18 @@ class TradingEngine:
                 {s: d for s, d in data.items()}
             )
         
-        # Execute bar callbacks
-        for callback in self._on_bar_callbacks:
-            callback(timestamp, data)
+        self._run_callbacks(self._on_bar_callbacks, timestamp, data)
     
     def process_events(self):
         """Process all events in the queue."""
+        # Retry closes that failed on an earlier bar
+        retry, self._unclosed = self._unclosed, set()
+        for symbol in retry:
+            self._queue_close(symbol)
+        
         self.event_queue.process_all()
+        self._entries.clear()
+        self._entering.clear()
     
     def generate_signal(
         self,
@@ -315,28 +382,19 @@ class TradingEngine:
     
     def close_pair_position(self, symbol1: str, symbol2: str):
         """Close a pair position."""
-        pos1 = self.portfolio.get_position(symbol1)
-        pos2 = self.portfolio.get_position(symbol2)
-        
-        if pos1 and not pos1.is_flat:
-            side = OrderSide.SELL if pos1.quantity > 0 else OrderSide.BUY
-            order = OrderEvent(
-                symbol=symbol1,
-                side=side,
-                quantity=abs(pos1.quantity),
+        for symbol in (symbol1, symbol2):
+            self._queue_close(symbol)
+    
+    def _queue_close(self, symbol: str):
+        """Queue the order that closes whatever is held in a symbol."""
+        quantity = self.portfolio.get_position_size(symbol)
+        if abs(quantity) > 1e-10:
+            self.event_queue.put(OrderEvent(
+                symbol=symbol,
+                side=OrderSide.SELL if quantity > 0 else OrderSide.BUY,
+                quantity=abs(quantity),
                 reduce_only=True
-            )
-            self.event_queue.put(order)
-        
-        if pos2 and not pos2.is_flat:
-            side = OrderSide.SELL if pos2.quantity > 0 else OrderSide.BUY
-            order = OrderEvent(
-                symbol=symbol2,
-                side=side,
-                quantity=abs(pos2.quantity),
-                reduce_only=True
-            )
-            self.event_queue.put(order)
+            ))
     
     def run_backtest(
         self,
@@ -434,6 +492,9 @@ class TradingEngine:
         if not tracked:
             raise ValueError("No symbols to trade: pass symbols=[...]")
         
+        if isinstance(self.execution, LiveExecutionHandler):
+            self._start_from_account()
+        
         self.is_running = True
         logger.info("Starting live trading loop")
         
@@ -460,8 +521,26 @@ class TradingEngine:
                     time.sleep(10)
                     
         except KeyboardInterrupt:
-            logger.info("Live trading stopped by user")
+            logger.warning(
+                f"Live trading stopped by user. Book: {self._describe_positions()}. "
+                "An order interrupted in flight is not in it: check the exchange."
+            )
             self.stop()
+    
+    def _start_from_account(self):
+        """Size positions from the real balance, and only start from a flat account."""
+        positions = self.execution.get_open_positions()
+        if positions:
+            held = ", ".join(f"{p['symbol']} {p['quantity']:g}" for p in positions)
+            raise RuntimeError(
+                f"The account already holds {held}. The engine cannot manage positions "
+                "it did not open; close them before starting."
+            )
+        balance = self.execution.get_account_balance(self.config.data.quote_currency)
+        if balance <= 0:
+            raise RuntimeError(f"No {self.config.data.quote_currency} balance to trade with")
+        self.portfolio.initial_capital = balance
+        self.portfolio.reset()
     
     def _fetch_current_data(self, symbols: List[str]) -> Dict[str, Dict]:
         """Fetch current market data from exchange."""

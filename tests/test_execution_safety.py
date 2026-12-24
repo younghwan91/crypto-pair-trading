@@ -2,7 +2,7 @@
 
 import dataclasses
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -11,7 +11,9 @@ from quantbox.core.engine import TradingEngine
 from quantbox.core.events import (
     FillEvent, OrderEvent, OrderSide, OrderType, SignalEvent, SignalType, create_pair_orders,
 )
-from quantbox.core.execution import BacktestExecutionHandler, LiveExecutionHandler
+from quantbox.core.execution import (
+    BacktestExecutionHandler, LiveExecutionHandler, OrderStateUnknown,
+)
 from quantbox.core.portfolio import Portfolio
 
 NOW = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -85,7 +87,9 @@ def make_config(mode=TradingMode.LIVE, testnet=False, **risk):
 
 
 def live(client):
-    return LiveExecutionHandler(make_config(), client)
+    handler = LiveExecutionHandler(make_config(), client)
+    handler.settle_seconds = 0
+    return handler
 
 
 def buy(quantity, **kwargs):
@@ -133,7 +137,21 @@ def test_unknown_order_state_is_not_resent():
     client.on_create = fail
     client.lookup_error = ConnectionError()
 
-    assert live(client).execute_order(buy(1.0)) is None
+    with pytest.raises(OrderStateUnknown):
+        live(client).execute_order(buy(1.0))
+    assert len(client.sent) == 1
+
+
+def test_order_that_shows_up_late_is_not_sent_twice(monkeypatch):
+    client = FakeClient()
+
+    def time_out(n, params):
+        # The request is still travelling and is accepted while we wait
+        monkeypatch.setattr("quantbox.core.execution.time.sleep", lambda s: client.accept(params))
+        raise TimeoutError
+    client.on_create = time_out
+
+    assert live(client).execute_order(buy(1.0)).fill_quantity == 1.0
     assert len(client.sent) == 1
 
 
@@ -141,6 +159,7 @@ def test_quantity_is_rounded_without_float_loss_and_then_validated():
     handler = live(FakeClient())
     assert handler.round_quantity(0.3, 'AAA') == 0.3
     assert handler.round_quantity(0.39, 'AAA') == 0.3
+    assert handler.round_quantity(0.3 - 0.1, 'AAA') == 0.2  # 0.19999999999999998
     client = FakeClient(price=90.0)
     assert live(client).execute_order(buy(0.59)) is None  # 53 before rounding, 45 after
     assert client.sent == []
@@ -170,6 +189,7 @@ def test_testnet_config_refuses_mainnet_client():
 
 def make_engine(mode=TradingMode.BACKTEST, client=None, **risk):
     engine = TradingEngine(make_config(mode, **risk), client)
+    engine.execution.settle_seconds = 0
     engine.update_market_data(NOW, {s: {'close': 100.0} for s in ('AAA', 'BBB')})
     engine.process_events()
     return engine
@@ -266,6 +286,131 @@ def test_run_live_needs_symbols_and_polls_them():
         engine.stop()
     engine.run_live(strategy, interval_seconds=0, symbols=['AAA'])
     assert seen['AAA']['close'] == 100.0
+
+
+def next_bar(engine, hours=1, prices=None):
+    engine.update_market_data(NOW + timedelta(hours=hours), {
+        s: {'close': p} for s, p in (prices or {'AAA': 100.0, 'BBB': 100.0}).items()})
+    engine.process_events()
+
+
+def sizes(engine):
+    return {s: p.quantity for s, p in engine.portfolio.positions.items()}
+
+
+@pytest.mark.parametrize('unknown', ['AAA', 'BBB'])
+def test_unknown_order_state_halts_trading(unknown):
+    client = FakeClient()
+
+    def time_out(n, params):
+        if params['symbol'] == unknown:
+            raise TimeoutError
+    client.on_create = time_out
+    client.lookup_error = ConnectionError()
+
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG)
+    sent = len(client.sent)
+    next_bar(engine)
+    signal(engine, SignalType.LONG)
+    assert engine.halted and len(client.sent) == sent
+
+
+def test_failed_exit_leg_is_retried_on_the_next_bar():
+    client = FakeClient()
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG)
+
+    def reject_bbb(n, params):
+        if params['symbol'] == 'BBB':
+            raise ApiError(-1003)
+    client.on_create = reject_bbb
+    signal(engine, SignalType.CLOSE_ALL)
+    assert set(sizes(engine)) == {'BBB'}
+
+    client.on_create = lambda n, params: None
+    next_bar(engine)
+    assert sizes(engine) == {}
+
+
+@pytest.mark.parametrize('partial', ['AAA', 'BBB'])
+def test_partial_fill_keeps_the_legs_in_proportion(partial):
+    client = FakeClient()
+    accept = client.accept
+
+    def accept_partially(params):
+        order = accept(params)
+        if params['symbol'] == partial and 'reduceOnly' not in params:
+            order.update(status='EXPIRED', executedQty='1.0')
+        return order
+    client.accept = accept_partially
+
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG)
+    assert sizes(engine)['AAA'] == pytest.approx(1.0, abs=0.11)
+    assert sizes(engine)['BBB'] == pytest.approx(-1.0, abs=0.11)
+
+
+def test_two_entry_signals_in_one_batch_open_one_position():
+    engine = make_engine()
+    for _ in range(2):
+        engine.generate_signal('AAA', 'BBB', SignalType.LONG, z_score=-2.5, hedge_ratio=1.0)
+    engine.process_events()
+    assert len(engine.execution.fill_history) == 2
+
+
+def test_repeated_exit_does_not_flip_the_position():
+    engine = make_engine()
+    signal(engine, SignalType.LONG)
+    for _ in range(2):
+        engine.generate_signal('AAA', 'BBB', SignalType.CLOSE_ALL, z_score=0.0, hedge_ratio=1.0)
+    engine.process_events()
+    assert sizes(engine) == {}
+
+
+def test_pair_with_an_untradable_leg_sends_nothing():
+    client = FakeClient()
+    engine = make_engine(TradingMode.LIVE, client)
+    signal(engine, SignalType.LONG, hedge_ratio=0.04)  # BBB below 50 USDT
+    assert client.sent == [] and sizes(engine) == {}
+
+
+def test_entry_needs_a_current_price():
+    engine = make_engine()
+    next_bar(engine, prices={'AAA': 100.0})
+    signal(engine, SignalType.LONG)
+    assert sizes(engine) == {}
+
+
+def test_broken_callback_does_not_swallow_an_exit():
+    engine = make_engine(TradingMode.PAPER, FakeClient())
+    signal(engine, SignalType.LONG)
+
+    def broken(event):
+        raise ValueError
+    engine.on_signal(broken)
+    signal(engine, SignalType.CLOSE_ALL)
+    assert sizes(engine) == {}
+
+
+def test_live_starts_flat_and_from_the_real_balance():
+    client = FakeClient()
+    client.futures_account_balance = lambda: [{'asset': 'USDT', 'availableBalance': '2000'}]
+    client.futures_account = lambda: {'positions': [
+        {'symbol': 'AAA', 'positionAmt': '1', 'entryPrice': '100', 'unrealizedProfit': '0', 'leverage': '1'}]}
+    engine = TradingEngine(make_config(), client)
+    with pytest.raises(RuntimeError, match='AAA'):
+        engine.run_live(lambda *a: None, symbols=['AAA'])
+
+    client.futures_account = lambda: {'positions': []}
+    engine.run_live(lambda engine, *a: engine.stop(), interval_seconds=0, symbols=['AAA'])
+    assert engine.portfolio.cash == 2000
+
+    def fail():
+        raise ConnectionError
+    client.futures_account = fail
+    with pytest.raises(ConnectionError):
+        engine.run_live(lambda *a: None, symbols=['AAA'])
 
 
 # --- portfolio accounting --------------------------------------------------
