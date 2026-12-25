@@ -26,10 +26,10 @@ Usage (offline, synthetic data; see quantbox/examples/offline_demo.py):
     treated as UTC.
 
 Author: QuantBox Team
-Version: 1.0.0
+Version: 0.2.0
 """
 
-__version__ = "1.0.0"
+__version__ = "0.2.0"
 __author__ = "QuantBox Team"
 
 # Core components

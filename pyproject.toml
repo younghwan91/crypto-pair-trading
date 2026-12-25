@@ -1,6 +1,6 @@
 [project]
 name = "trading-code"
-version = "0.1.0"
+version = "0.2.0"
 description = "Event-driven crypto pair trading (statistical arbitrage) framework unifying backtesting and live execution."
 readme = "README.md"
 license = "MIT"
