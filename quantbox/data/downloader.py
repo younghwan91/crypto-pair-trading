@@ -11,7 +11,7 @@ Provides efficient data download with:
 import os
 import time
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
 from tqdm import tqdm
@@ -62,26 +62,13 @@ class DataDownloader:
     
     def _interval_to_ms(self, interval: str) -> int:
         """Convert interval string to milliseconds."""
-        mapping = {
-            '1m': 60 * 1000,
-            '3m': 3 * 60 * 1000,
-            '5m': 5 * 60 * 1000,
-            '15m': 15 * 60 * 1000,
-            '30m': 30 * 60 * 1000,
-            '1h': 60 * 60 * 1000,
-            '2h': 2 * 60 * 60 * 1000,
-            '4h': 4 * 60 * 60 * 1000,
-            '1d': 24 * 60 * 60 * 1000,
-        }
-        return mapping.get(interval, 60 * 60 * 1000)
+        return Interval(interval).milliseconds  # ValueError if unsupported
     
     def _datetime_to_ms(self, dt: datetime) -> int:
-        """Convert datetime to milliseconds timestamp."""
+        """Convert datetime to milliseconds timestamp. Naive datetimes are UTC."""
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp() * 1000)
-    
-    def _ms_to_datetime(self, ms: int) -> datetime:
-        """Convert milliseconds timestamp to datetime."""
-        return datetime.utcfromtimestamp(ms / 1000)
     
     def get_trading_coins(
         self,
@@ -114,15 +101,14 @@ class DataDownloader:
             logger.info(f"Found {len(trading_coins)} tradable pairs")
             
             if sort_by_volume:
-                # Get volumes
-                volume_dict = {}
-                for coin in tqdm(trading_coins, desc="Fetching volumes"):
-                    try:
-                        self._rate_limit_wait()
-                        ticker = self.client.get_ticker(symbol=coin)
-                        volume_dict[coin] = float(ticker['quoteVolume'])
-                    except Exception as e:
-                        logger.debug(f"Failed to get volume for {coin}: {e}")
+                # 24h futures volumes, all symbols in one request
+                self._rate_limit_wait()
+                tradable = set(trading_coins)
+                volume_dict = {
+                    ticker['symbol']: float(ticker['quoteVolume'])
+                    for ticker in self.client.futures_ticker()
+                    if ticker['symbol'] in tradable
+                }
                 
                 # Sort by volume
                 sorted_coins = sorted(
@@ -150,18 +136,32 @@ class DataDownloader:
         use_cache: bool = True
     ) -> Optional[pd.DataFrame]:
         """
-        Download kline data for a symbol.
+        Download USDT-M futures klines for a symbol.
+        
+        Only finished bars are returned. A request that keeps failing raises
+        instead of leaving a gap in the data.
         
         Args:
             symbol: Trading symbol
             interval: Time interval
-            start: Start datetime
-            end: End datetime
+            start: Start datetime (naive means UTC)
+            end: End datetime (naive means UTC)
             use_cache: Whether to use caching
             
         Returns:
-            DataFrame with OHLCV data
+            DataFrame with OHLCV data indexed by naive UTC open time
         """
+        # Open times of the first and last finished bar in the range. The cache is
+        # keyed by them, so it holds complete ranges only, and asking again for
+        # data "until now" is a hit until the next bar closes.
+        interval_ms = self._interval_to_ms(interval)
+        start_ms = -(-self._datetime_to_ms(start) // interval_ms) * interval_ms
+        last_finished = (int(time.time() * 1000) // interval_ms - 1) * interval_ms
+        end_ms = min(self._datetime_to_ms(end) // interval_ms * interval_ms, last_finished)
+        start, end = (
+            datetime.fromtimestamp(ms / 1000, tz=timezone.utc) for ms in (start_ms, end_ms)
+        )
+        
         # Try cache first
         if use_cache and self.cache:
             cached = self.cache.get(symbol, interval, start, end)
@@ -169,36 +169,18 @@ class DataDownloader:
                 return cached
         
         # Download in batches
-        start_ms = self._datetime_to_ms(start)
-        end_ms = self._datetime_to_ms(end)
-        interval_ms = self._interval_to_ms(interval)
-        
         all_klines = []
         current_ms = start_ms
         
-        while current_ms < end_ms:
-            try:
-                self._rate_limit_wait()
-                
-                batch_end = min(current_ms + self.batch_limit * interval_ms, end_ms)
-                
-                klines = self.client.get_historical_klines(
-                    symbol=symbol,
-                    interval=interval,
-                    start_str=str(current_ms),
-                    end_str=str(batch_end),
-                    limit=self.batch_limit
-                )
-                
-                if not klines:
-                    break
-                
+        while current_ms <= end_ms:
+            batch_end = min(current_ms + self.batch_limit * interval_ms, end_ms)
+            klines = self._request_klines(symbol, interval, current_ms, batch_end)
+            
+            if klines:
                 all_klines.extend(klines)
                 current_ms = klines[-1][6] + 1  # Close time + 1ms
-                
-            except Exception as e:
-                logger.error(f"Error downloading {symbol} at {current_ms}: {e}")
-                current_ms += interval_ms * self.batch_limit
+            else:
+                current_ms = batch_end + interval_ms  # not listed yet: later batches may have data
         
         if not all_klines:
             logger.warning(f"No data downloaded for {symbol}")
@@ -214,12 +196,33 @@ class DataDownloader:
         # Remove duplicates
         df = df[~df.index.duplicated(keep='first')]
         
-        # Cache result
-        if use_cache and self.cache:
+        # Cache result, unless the last bar closed only just now: with a clock
+        # that is a little ahead it may still be changing
+        settled = time.time() * 1000 - (end_ms + interval_ms) >= 60_000
+        if use_cache and self.cache and settled:
             self.cache.put(symbol, interval, start, end, df)
         
         logger.info(f"Downloaded {len(df)} bars for {symbol}")
         return df
+    
+    def _request_klines(self, symbol: str, interval: str, start_ms: int, end_ms: int) -> List:
+        """One klines request, retried with backoff; raises when all attempts fail."""
+        exchange = self.config.exchange
+        for attempt in range(exchange.max_retries):
+            self._rate_limit_wait()
+            try:
+                return self.client.futures_klines(
+                    symbol=symbol,
+                    interval=interval,
+                    startTime=start_ms,
+                    endTime=end_ms,
+                    limit=self.batch_limit
+                )
+            except Exception as e:
+                logger.warning(f"Klines attempt {attempt + 1} failed for {symbol} at {start_ms}: {e}")
+                if attempt == exchange.max_retries - 1:
+                    raise
+                time.sleep(exchange.retry_delay * (2 ** attempt))
     
     def download_multiple(
         self,

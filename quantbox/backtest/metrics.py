@@ -90,7 +90,7 @@ def calculate_metrics(
     trades: List,
     initial_capital: float,
     risk_free_rate: float = 0.0,
-    periods_per_year: int = 252
+    periods_per_year: float = 252
 ) -> PerformanceMetrics:
     """
     Calculate comprehensive performance metrics.
@@ -100,7 +100,8 @@ def calculate_metrics(
         trades: List of TradeRecord objects
         initial_capital: Starting capital
         risk_free_rate: Risk-free rate for Sharpe calculation
-        periods_per_year: Number of periods per year (252 for daily)
+        periods_per_year: Number of periods per year (252 for daily
+            stock bars, 365 for daily and 8760 for hourly crypto bars)
         
     Returns:
         PerformanceMetrics object
@@ -108,6 +109,7 @@ def calculate_metrics(
     metrics = PerformanceMetrics()
     
     if equity_curve.empty:
+        metrics.final_capital = metrics.peak_capital = initial_capital
         return metrics
     
     # Extract equity values
@@ -142,12 +144,11 @@ def calculate_metrics(
         if np.std(excess_returns) > 0:
             metrics.sharpe_ratio = np.mean(excess_returns) / np.std(excess_returns) * np.sqrt(periods_per_year)
         
-        # Sortino ratio (downside deviation)
-        negative_returns = returns[returns < 0]
-        if len(negative_returns) > 0:
-            downside_std = np.std(negative_returns)
-            if downside_std > 0:
-                metrics.sortino_ratio = np.mean(excess_returns) / downside_std * np.sqrt(periods_per_year)
+        # Sortino ratio: downside deviation is taken from the target over all
+        # periods, not around the mean of the losing ones
+        downside_dev = np.sqrt(np.mean(np.minimum(excess_returns, 0) ** 2))
+        if downside_dev > 0:
+            metrics.sortino_ratio = np.mean(excess_returns) / downside_dev * np.sqrt(periods_per_year)
     
     # Drawdown analysis
     peak = np.maximum.accumulate(equity)
@@ -225,7 +226,8 @@ def calculate_metrics(
 
 def calculate_rolling_metrics(
     equity_curve: pd.DataFrame,
-    window: int = 252
+    window: int = 252,
+    periods_per_year: float = 252
 ) -> pd.DataFrame:
     """
     Calculate rolling performance metrics.
@@ -242,12 +244,12 @@ def calculate_rolling_metrics(
     rolling['rolling_return'] = equity / equity.shift(window) - 1
     
     # Rolling volatility
-    rolling['rolling_volatility'] = returns.rolling(window).std() * np.sqrt(252)
+    rolling['rolling_volatility'] = returns.rolling(window).std() * np.sqrt(periods_per_year)
     
     # Rolling Sharpe
     rolling_mean = returns.rolling(window).mean()
     rolling_std = returns.rolling(window).std()
-    rolling['rolling_sharpe'] = (rolling_mean / rolling_std) * np.sqrt(252)
+    rolling['rolling_sharpe'] = (rolling_mean / rolling_std) * np.sqrt(periods_per_year)
     
     # Rolling max drawdown
     def max_dd(x):
@@ -264,7 +266,7 @@ def calculate_monthly_returns(equity_curve: pd.DataFrame) -> pd.DataFrame:
     """
     Calculate monthly returns table.
     """
-    if 'equity' not in equity_curve.columns:
+    if equity_curve.empty or 'equity' not in equity_curve.columns:
         return pd.DataFrame()
     
     equity = equity_curve['equity'].copy()
@@ -272,7 +274,10 @@ def calculate_monthly_returns(equity_curve: pd.DataFrame) -> pd.DataFrame:
     
     # Resample to monthly (ME = Month End for pandas >= 2.2)
     monthly = equity.resample('ME').last()
-    monthly_returns = monthly.pct_change()
+    # The first month is measured from the first equity value
+    previous = monthly.shift(1)
+    previous.iloc[0] = equity.iloc[0]
+    monthly_returns = monthly / previous - 1
     
     # Pivot to year x month format
     monthly_returns.index = pd.MultiIndex.from_arrays([
@@ -281,11 +286,12 @@ def calculate_monthly_returns(equity_curve: pd.DataFrame) -> pd.DataFrame:
     ])
     
     pivot = monthly_returns.unstack()
-    pivot.columns = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][:len(pivot.columns)]
+    names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+             'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    pivot.columns = [names[month - 1] for month in pivot.columns]
     
-    # Add yearly return
-    pivot['Year'] = pivot.sum(axis=1)
+    # Add yearly return, compounded over the months present
+    pivot['Year'] = (1 + pivot).prod(axis=1) - 1
     
     return pivot * 100  # Convert to percentage
 
@@ -326,28 +332,30 @@ def monte_carlo_analysis(
     trades: List,
     initial_capital: float,
     num_simulations: int = 1000,
-    confidence_level: float = 0.95
+    confidence_level: float = 0.95,
+    seed: Optional[int] = None
 ) -> Dict:
     """
     Run Monte Carlo simulation on trade sequence.
     
-    Randomly reorders trades to estimate distribution of outcomes.
+    Resamples trades with replacement to estimate the distribution of outcomes.
+    (Only reordering them would give the same final capital every time.)
     """
     if not trades:
         return {}
     
     pnls = [t.pnl for t in trades]
     
+    rng = np.random.default_rng(seed)
     final_capitals = []
     max_drawdowns = []
     
     for _ in range(num_simulations):
-        # Shuffle trade order
-        shuffled_pnls = np.random.permutation(pnls)
+        sampled_pnls = rng.choice(pnls, size=len(pnls), replace=True)
         
         # Calculate equity curve
         equity = [initial_capital]
-        for pnl in shuffled_pnls:
+        for pnl in sampled_pnls:
             equity.append(equity[-1] + pnl)
         
         equity = np.array(equity)

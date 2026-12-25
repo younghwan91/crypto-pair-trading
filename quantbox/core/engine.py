@@ -5,6 +5,7 @@ Provides unified interface for both backtesting and live trading.
 """
 
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Callable, Any
 import pandas as pd
@@ -14,12 +15,13 @@ from tqdm import tqdm
 from quantbox.core.config import Config, TradingMode
 from quantbox.core.events import (
     EventQueue, EventType, Event, MarketEvent, SignalEvent, 
-    OrderEvent, FillEvent, OrderSide, SignalType, create_pair_orders
+    OrderEvent, FillEvent, OrderSide, SignalType, EXIT_SIGNALS, create_pair_orders
 )
 from quantbox.core.portfolio import Portfolio
+from quantbox.core.timeline import bars_by_time, build_timeline, drop_bad_bars
 from quantbox.core.execution import (
     ExecutionHandler, BacktestExecutionHandler, LiveExecutionHandler,
-    create_execution_handler
+    OrderStateUnknown, create_execution_handler
 )
 
 
@@ -68,6 +70,15 @@ class TradingEngine:
         # State
         self.is_running = False
         
+        self.halted = False
+        
+        # Pair entries in flight, keyed by the signal that created them
+        self._entries: Dict[str, Dict] = {}
+        self._entering: set = set()  # their symbols
+        self._owner: Dict[str, frozenset] = {}  # symbol -> pair that opened it
+        self._unclosed: Dict[str, float] = {}  # quantity a closing order left open
+        self._price_time: Dict[str, datetime] = {}
+        
         # Register event handlers
         self._setup_event_handlers()
         
@@ -81,14 +92,14 @@ class TradingEngine:
         self.event_queue.register_handler(EventType.MARKET, self._handle_market)
     
     def register_strategy(self, name: str, strategy):
-        """Register a trading strategy."""
+        """Name a strategy for the strategy_id of signals. It is run by your strategy_func."""
         self.strategies[name] = strategy
         if not self.active_strategy:
             self.active_strategy = name
         logger.info(f"Registered strategy: {name}")
     
     def set_active_strategy(self, name: str):
-        """Set the active trading strategy."""
+        """Choose whose name goes into the strategy_id of signals."""
         if name not in self.strategies:
             raise ValueError(f"Strategy '{name}' not registered")
         self.active_strategy = name
@@ -117,28 +128,58 @@ class TradingEngine:
             f"z-score: {event.z_score:.3f}"
         )
         
-        # Execute callbacks
-        for callback in self._on_signal_callbacks:
-            callback(event)
+        self._run_callbacks(self._on_signal_callbacks, event)
         
         # Check if we should act on signal
         if not self._validate_signal(event):
             return
         
+        # Exits close what is held; they are never sized as new orders
+        if event.signal_type in EXIT_SIGNALS:
+            # The strategy may believe it holds a pair whose entry was skipped;
+            # a leg opened for another pair must keep its hedge
+            pair = frozenset((event.symbol1, event.symbol2))
+            for symbol in (event.symbol1, event.symbol2):
+                if self._owner.get(symbol, pair) == pair:
+                    self._queue_close(symbol)
+                else:
+                    logger.warning(f"Not closing {symbol}: it belongs to another pair")
+            return
+        
         # Generate orders from signal
         orders = self._generate_orders_from_signal(event)
         
+        # Check both legs first: opening one that cannot be hedged only costs fees
+        for order in orders:
+            valid, message = self.execution.check_order(order)
+            if not valid:
+                logger.error(f"Skipping {event.symbol1}/{event.symbol2}: {order.symbol}: {message}")
+                return
+        
+        if orders:
+            self._entries[event.event_id] = {'first': None, 'failed': False, 'ratio': 1.0}
+            self._entering.update((event.symbol1, event.symbol2))
+            pair = frozenset((event.symbol1, event.symbol2))
+            self._owner.update({event.symbol1: pair, event.symbol2: pair})
         for order in orders:
             self.event_queue.put(order)
     
     def _validate_signal(self, signal: SignalEvent) -> bool:
         """Validate if signal should be acted upon."""
+        # Exits reduce risk: no entry limit may block them, least of all the
+        # drawdown limit, which would trap a losing position.
+        if signal.signal_type in EXIT_SIGNALS:
+            return True
+        
+        if self.halted or self._entering & {signal.symbol1, signal.symbol2}:
+            logger.debug("Halted or already entering, skipping signal")
+            return False
+        
         # Check position limits
         if self.portfolio.has_position(signal.symbol1) or \
            self.portfolio.has_position(signal.symbol2):
-            if signal.signal_type not in [SignalType.EXIT_LONG, SignalType.EXIT_SHORT, SignalType.CLOSE_ALL]:
-                logger.debug(f"Already have position for pair, skipping signal")
-                return False
+            logger.debug("Already have position for pair, skipping signal")
+            return False
         
         # Check drawdown limit
         if self.portfolio.current_drawdown > self.config.risk.max_drawdown:
@@ -154,7 +195,16 @@ class TradingEngine:
         price2 = self.current_prices.get(signal.symbol2, 0)
         
         if price1 <= 0 or price2 <= 0:
-            logger.error(f"Invalid prices for order generation")
+            logger.error("Invalid prices for order generation")
+            return []
+        
+        for symbol in (signal.symbol1, signal.symbol2):
+            if self._price_time.get(symbol) != self.current_time:
+                logger.error(f"No current price for {symbol}, skipping entry")
+                return []
+        
+        if not np.isfinite(signal.hedge_ratio) or signal.hedge_ratio == 0:
+            logger.error(f"Invalid hedge ratio for order generation: {signal.hedge_ratio}")
             return []
         
         # Calculate position size
@@ -173,13 +223,76 @@ class TradingEngine:
     
     def _handle_order(self, event: OrderEvent):
         """Handle order event."""
-        logger.debug(f"Order: {event.side.value} {event.quantity:.6f} {event.symbol}")
+        if self.halted:
+            logger.error(f"Halted, not sending {event.side.value} {event.quantity:.6f} {event.symbol}")
+            return
         
-        # Execute order
-        fill = self.execution.execute_order(event)
+        if event.reduce_only:
+            # Never more than what is held: a repeated exit must not flip it
+            held = self.portfolio.get_position_size(event.symbol)
+            if held == 0 or (held > 0) == (event.side == OrderSide.BUY):
+                return
+            event = replace(event, quantity=min(event.quantity, abs(held)))
+        
+        entry = self._entries.get(event.parent_order_id) if event.is_pair_order else None
+        if entry is not None:
+            if entry['failed']:
+                logger.error(f"Skipping {event.symbol}: the other leg was not filled")
+                return
+            # Hedge what the first leg really filled
+            event = replace(event, quantity=event.quantity * entry['ratio'])
+        
+        logger.debug(f"Order: {event.side.value} {event.quantity:.6f} {event.symbol}")
+        try:
+            fill = self.execution.execute_order(event)
+        except OrderStateUnknown as e:
+            self.halt(str(e))
+            return
         
         if fill:
-            self.event_queue.put(fill)
+            # Book it now: later orders in the queue depend on the position
+            self.event_queue.process(fill)
+        
+        if entry is not None:
+            self._settle_leg(event, fill, entry)
+        elif event.reduce_only:
+            requested = self.execution.round_quantity(event.quantity, event.symbol)
+            missing = requested - (fill.fill_quantity if fill else 0.0)
+            if missing > requested * 1e-6:
+                logger.error(f"{missing:g} {event.symbol} not closed; retried on the next bar")
+                self._unclosed[event.symbol] = missing
+    
+    def _settle_leg(self, order: OrderEvent, fill: Optional[FillEvent], entry: Dict):
+        """Keep both legs of an entry in proportion, also after partial fills."""
+        requested = self.execution.round_quantity(order.quantity, order.symbol)
+        filled = min(1.0, fill.fill_quantity / requested) if fill else 0.0
+        
+        if entry['first'] is None:
+            entry['first'] = fill
+            entry['failed'] = fill is None
+            entry['ratio'] = fill.fill_quantity / order.quantity if fill else 0.0
+        elif filled < 1.0:
+            first = entry['first']
+            logger.error(
+                f"{order.symbol} leg filled {filled:.0%}; unwinding the unhedged part of {first.symbol}"
+            )
+            self.event_queue.put(OrderEvent(
+                symbol=first.symbol,
+                side=OrderSide.SELL if first.side == OrderSide.BUY else OrderSide.BUY,
+                quantity=first.fill_quantity * (1 - filled),
+                reduce_only=True
+            ))
+    
+    def halt(self, reason: str):
+        """Stop trading because the real position is no longer known."""
+        self.halted = True
+        self.is_running = False
+        logger.critical(f"Trading halted: {reason}. Book: {self._describe_positions()}")
+    
+    def _describe_positions(self) -> str:
+        return ", ".join(
+            f"{symbol} {pos.quantity:g}" for symbol, pos in self.portfolio.positions.items()
+        ) or "no positions"
     
     def _handle_fill(self, event: FillEvent):
         """Handle fill event."""
@@ -191,9 +304,17 @@ class TradingEngine:
         # Update portfolio
         self.portfolio.process_fill(event)
         
-        # Execute callbacks
-        for callback in self._on_fill_callbacks:
-            callback(event)
+        self._run_callbacks(self._on_fill_callbacks, event)
+    
+    def _run_callbacks(self, callbacks: List[Callable], *args):
+        """While trading, a broken callback must not swallow an exit."""
+        for callback in callbacks:
+            try:
+                callback(*args)
+            except Exception:
+                if self.config.mode == TradingMode.BACKTEST:
+                    raise
+                logger.exception("Callback failed")
     
     def update_market_data(
         self,
@@ -213,6 +334,7 @@ class TradingEngine:
         # Update prices
         for symbol, ohlcv in data.items():
             self.current_prices[symbol] = ohlcv['close']
+            self._price_time[symbol] = timestamp
             
             # Create market event
             market_event = MarketEvent(
@@ -228,19 +350,20 @@ class TradingEngine:
         
         # Update execution handler for backtest
         if isinstance(self.execution, BacktestExecutionHandler):
-            self.execution.update_market_data(
-                timestamp, 
-                self.current_prices,
-                {s: d for s, d in data.items()}
-            )
+            self.execution.update_market_data(timestamp, self.current_prices)
         
-        # Execute bar callbacks
-        for callback in self._on_bar_callbacks:
-            callback(timestamp, data)
+        self._run_callbacks(self._on_bar_callbacks, timestamp, data)
     
     def process_events(self):
         """Process all events in the queue."""
+        # Retry closes that failed on an earlier bar
+        retry, self._unclosed = self._unclosed, {}
+        for symbol, quantity in retry.items():
+            self._queue_close(symbol, quantity)
+        
         self.event_queue.process_all()
+        self._entries.clear()
+        self._entering.clear()
     
     def generate_signal(
         self,
@@ -265,26 +388,19 @@ class TradingEngine:
     
     def close_pair_position(self, symbol1: str, symbol2: str):
         """Close a pair position."""
-        pos1 = self.portfolio.get_position(symbol1)
-        pos2 = self.portfolio.get_position(symbol2)
-        
-        if pos1 and not pos1.is_flat:
-            side = OrderSide.SELL if pos1.quantity > 0 else OrderSide.BUY
-            order = OrderEvent(
-                symbol=symbol1,
-                side=side,
-                quantity=abs(pos1.quantity)
-            )
-            self.event_queue.put(order)
-        
-        if pos2 and not pos2.is_flat:
-            side = OrderSide.SELL if pos2.quantity > 0 else OrderSide.BUY
-            order = OrderEvent(
-                symbol=symbol2,
-                side=side,
-                quantity=abs(pos2.quantity)
-            )
-            self.event_queue.put(order)
+        for symbol in (symbol1, symbol2):
+            self._queue_close(symbol)
+    
+    def _queue_close(self, symbol: str, quantity: Optional[float] = None):
+        """Queue the order that closes a position, or only the given quantity of it."""
+        held = self.portfolio.get_position_size(symbol)
+        if abs(held) > 1e-10:
+            self.event_queue.put(OrderEvent(
+                symbol=symbol,
+                side=OrderSide.SELL if held > 0 else OrderSide.BUY,
+                quantity=abs(held) if quantity is None else quantity,
+                reduce_only=True
+            ))
     
     def run_backtest(
         self,
@@ -301,17 +417,20 @@ class TradingEngine:
             progress: Show progress bar
             
         Returns:
-            Dict with performance metrics
+            Dict with 'metrics' (a dict, see Portfolio.get_performance_metrics),
+            'equity_curve' and 'trades'. BacktestAnalyzer and the dashboard
+            expect the results of BacktestRunner, not these.
         """
         if self.config.mode != TradingMode.BACKTEST:
             raise ValueError("Engine must be in BACKTEST mode")
         
         self.is_running = True
         self.portfolio.reset()
+        self._owner.clear()
         
-        # Get common timestamps
-        first_df = next(iter(data.values()))
-        timestamps = first_df.index.tolist()
+        data = drop_bad_bars(data)
+        timestamps = build_timeline(data)
+        bars = {symbol: bars_by_time(df) for symbol, df in data.items()}
         
         logger.info(f"Starting backtest with {len(timestamps)} bars")
         
@@ -322,17 +441,7 @@ class TradingEngine:
                 break
             
             # Gather data for all symbols at this timestamp
-            bar_data = {}
-            for symbol, df in data.items():
-                if timestamp in df.index:
-                    row = df.loc[timestamp]
-                    bar_data[symbol] = {
-                        'open': row['Open'],
-                        'high': row['High'],
-                        'low': row['Low'],
-                        'close': row['Close'],
-                        'volume': row.get('Volume', 0)
-                    }
+            bar_data = {s: b[timestamp] for s, b in bars.items() if timestamp in b}
             
             # Update market data
             self.update_market_data(timestamp, bar_data)
@@ -355,13 +464,20 @@ class TradingEngine:
             'trades': self.portfolio.get_trades_dataframe()
         }
     
-    def run_live(self, strategy_func: Callable, interval_seconds: int = 60):
+    def run_live(
+        self,
+        strategy_func: Callable,
+        interval_seconds: int = 60,
+        symbols: Optional[List[str]] = None
+    ):
         """
-        Run live trading loop.
+        Run live trading loop. In PAPER mode prices come from the exchange
+        client but fills are simulated; no order is sent.
         
         Args:
             strategy_func: Function that generates signals
             interval_seconds: Seconds between strategy updates
+            symbols: Symbols to poll (default: those already in current_prices)
         """
         import time
         
@@ -371,6 +487,13 @@ class TradingEngine:
         if not self.client:
             raise ValueError("Exchange client required for live trading")
         
+        tracked = list(symbols) if symbols else list(self.current_prices)
+        if not tracked:
+            raise ValueError("No symbols to trade: pass symbols=[...]")
+        
+        if isinstance(self.execution, LiveExecutionHandler):
+            self._start_from_account()
+        
         self.is_running = True
         logger.info("Starting live trading loop")
         
@@ -378,34 +501,55 @@ class TradingEngine:
             while self.is_running:
                 try:
                     # Get current market data
-                    bar_data = self._fetch_current_data()
+                    bar_data = self._fetch_current_data(tracked)
                     
                     # Update market data
                     self.update_market_data(datetime.now(timezone.utc), bar_data)
                     
                     # Run strategy
-                    strategy_func(self, datetime.now(timezone.utc), bar_data)
+                    try:
+                        strategy_func(self, datetime.now(timezone.utc), bar_data)
+                    except Exception as e:
+                        logger.exception(f"Strategy failed: {e!r}")
                     
-                    # Process events
+                    # Process events, also after a failure: exits must go out
                     self.process_events()
+                    self.portfolio.record_snapshot()
                     
                     # Wait for next interval
                     time.sleep(interval_seconds)
                     
                 except Exception as e:
-                    logger.error(f"Error in live trading loop: {e}")
+                    logger.exception(f"Error in live trading loop: {e!r}")
                     time.sleep(10)
                     
         except KeyboardInterrupt:
-            logger.info("Live trading stopped by user")
+            logger.warning(
+                f"Live trading stopped by user. Book: {self._describe_positions()}. "
+                "An order interrupted in flight is not in it: check the exchange."
+            )
             self.stop()
     
-    def _fetch_current_data(self) -> Dict[str, Dict]:
+    def _start_from_account(self):
+        """Size positions from the real balance, and only start from a flat account."""
+        positions = self.execution.get_open_positions()
+        if positions:
+            held = ", ".join(f"{p['symbol']} {p['quantity']:g}" for p in positions)
+            raise RuntimeError(
+                f"The account already holds {held}. The engine cannot manage positions "
+                "it did not open; close them before starting."
+            )
+        balance = self.execution.get_account_balance(self.config.data.quote_currency)
+        if balance <= 0:
+            raise RuntimeError(f"No {self.config.data.quote_currency} balance to trade with")
+        self.portfolio.initial_capital = balance
+        self.portfolio.reset()
+    
+    def _fetch_current_data(self, symbols: List[str]) -> Dict[str, Dict]:
         """Fetch current market data from exchange."""
         data = {}
         
-        # Get prices for tracked symbols
-        for symbol in self.current_prices.keys():
+        for symbol in symbols:
             try:
                 ticker = self.client.futures_symbol_ticker(symbol=symbol)
                 data[symbol] = {

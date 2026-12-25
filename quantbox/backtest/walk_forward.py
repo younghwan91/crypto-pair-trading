@@ -12,6 +12,7 @@ from tqdm import tqdm
 
 from quantbox.backtest.runner import BacktestRunner, BacktestConfig
 from quantbox.backtest.metrics import PerformanceMetrics, calculate_metrics
+from quantbox.core.timeline import build_timeline, drop_bad_bars
 
 
 logger = logging.getLogger('WalkForward')
@@ -48,7 +49,7 @@ class WalkForwardAnalysis:
         train_periods: int = 500,  # Bars for training
         test_periods: int = 100,   # Bars for testing
         step_periods: int = 100,   # Bars to step forward
-        min_trades: int = 10       # Minimum trades for valid window
+        min_trades: int = 10       # Minimum training trades to accept parameters
     ):
         self.train_periods = train_periods
         self.test_periods = test_periods
@@ -79,7 +80,16 @@ class WalkForwardAnalysis:
         Returns:
             Dict with combined results
         """
+        self.windows = []
+        
         # Generate windows
+        data = drop_bad_bars(data)
+        trading = param_ranges.get('trading_periods', (BacktestConfig().trading_periods,))[0]
+        if optimization_func is None and self.test_periods < trading:
+            raise ValueError(
+                f"test_periods ({self.test_periods}) is shorter than trading_periods "
+                f"({trading}): no test bar would ever be traded"
+            )
         windows = self._generate_windows(data)
         logger.info(f"Generated {len(windows)} walk-forward windows")
         
@@ -106,8 +116,7 @@ class WalkForwardAnalysis:
         data: Dict[str, pd.DataFrame]
     ) -> List[Tuple[datetime, datetime, datetime, datetime]]:
         """Generate walk-forward windows."""
-        first_df = next(iter(data.values()))
-        timestamps = first_df.index.tolist()
+        timestamps = build_timeline(data)
         total_bars = len(timestamps)
         
         windows = []
@@ -145,13 +154,7 @@ class WalkForwardAnalysis:
             if train_start in df.index
         }
         
-        test_data = {
-            symbol: df.loc[test_start:test_end].copy()
-            for symbol, df in data.items()
-            if test_start in df.index
-        }
-        
-        if not train_data or not test_data:
+        if not train_data:
             return None
         
         # Optimize on training data
@@ -161,14 +164,36 @@ class WalkForwardAnalysis:
             best_params, train_metrics = self._default_optimize(train_data, param_ranges)
         
         if not best_params:
+            logger.warning(
+                f"Window {window_id} skipped: no parameters reached "
+                f"{self.min_trades} trades in training"
+            )
             return None
+        
+        trading = BacktestConfig(**best_params).trading_periods
+        if trading > self.test_periods:
+            logger.warning(
+                f"Window {window_id} skipped: the best trading_periods ({trading}) "
+                f"does not fit into {self.test_periods} test bars"
+            )
+            return None
+        
+        # The first test bars need a formation period: take it from the end of
+        # the training data. Trading itself still starts at test_start.
+        timeline = build_timeline(data)
+        formation = BacktestConfig(**best_params).formation_periods
+        first = max(0, timeline.index(test_start) - formation)
+        test_data = {
+            symbol: df.loc[timeline[first]:test_end].copy()
+            for symbol, df in data.items()
+        }
         
         # Test on out-of-sample data
         test_metrics = self._test_params(test_data, best_params)
         
         # Calculate efficiency ratio
         efficiency = 0.0
-        if train_metrics and train_metrics.total_return_pct != 0:
+        if train_metrics and train_metrics.total_return_pct > 0:
             efficiency = test_metrics.total_return_pct / train_metrics.total_return_pct
         
         return WalkForwardWindow(
@@ -201,15 +226,19 @@ class WalkForwardAnalysis:
         ]
         
         from itertools import product
+        selections = {}
         for values in product(*param_values):
             params = dict(zip(param_names, values))
             
             # Run backtest
             config = BacktestConfig(**params)
-            runner = BacktestRunner(config)
+            runner = BacktestRunner(config, selections)
             results = runner.run_backtest(train_data, progress=False)
             
             metrics = results.get('metrics', PerformanceMetrics())
+            
+            if metrics.total_trades < max(1, self.min_trades):
+                continue
             
             # Score by Sharpe ratio
             score = metrics.sharpe_ratio
@@ -255,7 +284,7 @@ class WalkForwardAnalysis:
             'min_efficiency': min(efficiencies) if efficiencies else 0,
             'max_efficiency': max(efficiencies) if efficiencies else 0,
             'positive_windows': sum(1 for r in test_returns if r > 0),
-            'negative_windows': sum(1 for r in test_returns if r <= 0),
+            'negative_windows': sum(1 for r in test_returns if r < 0),
         }
         
         # Window details

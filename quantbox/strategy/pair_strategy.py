@@ -60,6 +60,7 @@ class PairTradingStrategy(StatefulStrategy):
         
         # Pair data cache
         self._pair_cache: Dict[Tuple[str, str], Dict] = {}
+        self._warned_no_pairs = False
         
         # Price history for hedge recalculation
         self._price_history: Dict[str, List[Tuple[datetime, float]]] = {}
@@ -106,6 +107,14 @@ class PairTradingStrategy(StatefulStrategy):
             data1, data2, symbol1, symbol2,
             train_ratio=1.0  # Use all data for initial calculation
         )
+        
+        # Rolling statistics need history from the first trading bar on
+        for symbol, df in ((symbol1, data1), (symbol2, data2)):
+            if symbol not in self._price_history:
+                closes = df['Close'].iloc[-self._max_history:]
+                self._price_history[symbol] = [
+                    (to_utc(ts), price) for ts, price in closes.items()
+                ]
         
         self._pair_cache[(symbol1, symbol2)] = {
             'hedge_ratio': pair_data.hedge_ratio,
@@ -169,6 +178,7 @@ class PairTradingStrategy(StatefulStrategy):
         
         # Align series
         common_idx = series1.index.intersection(series2.index)
+        common_idx = common_idx[-self.config['lookback_periods']:]
         s1 = series1.loc[common_idx]
         s2 = series2.loc[common_idx]
         
@@ -263,16 +273,23 @@ class PairTradingStrategy(StatefulStrategy):
         self,
         timestamp: datetime,
         data: Dict[str, Dict[str, float]]
-    ) -> Optional[Dict]:
+    ) -> List[Dict]:
         """
-        Process new bar of data.
+        Process new bar of data and return the signals of all pairs.
         
-        This is called by the trading engine for each new bar.
+        BacktestRunner calls this for each new bar; with TradingEngine, call it
+        from your strategy_func. Several pairs
+        can signal on the same bar; act on every signal, because the state of
+        those pairs has already been updated.
         """
         timestamp = to_utc(timestamp)
 
         # Update price history
         self.update_price_history(timestamp, data)
+        
+        if not self._pair_cache and not self._warned_no_pairs:
+            logger.warning("No pairs to trade: call initialize_pair() before on_bar()")
+            self._warned_no_pairs = True
         
         # Process each tracked pair
         signals = []
@@ -292,7 +309,7 @@ class PairTradingStrategy(StatefulStrategy):
             if signal:
                 signals.append(signal)
         
-        return signals[0] if signals else None
+        return signals
     
     def _process_pair_bar(
         self,

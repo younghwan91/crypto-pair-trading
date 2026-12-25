@@ -57,6 +57,8 @@ class SensitivityAnalyzer:
             param_bounds: Optional bounds for each parameter
             objective_func: Scoring function (metrics -> score)
         """
+        if base_params is None:
+            raise ValueError("base_params is None: the optimizer found no parameters that trade")
         self.base_params = base_params.copy()
         self.param_bounds = param_bounds or {}
         self.objective_func = objective_func or (lambda m: m.sharpe_ratio)
@@ -95,6 +97,7 @@ class SensitivityAnalyzer:
         
         scores = []
         all_metrics = []
+        selections = {}
         
         iterator = values
         if progress:
@@ -105,11 +108,12 @@ class SensitivityAnalyzer:
             params[param_name] = value
             
             config = BacktestConfig(**params)
-            runner = BacktestRunner(config)
+            runner = BacktestRunner(config, selections)
             results = runner.run_backtest(data, progress=False)
             
             metrics = results.get('metrics', PerformanceMetrics())
-            score = self.objective_func(metrics)
+            # Without trades there is nothing to score (as in the optimizers)
+            score = self.objective_func(metrics) if metrics.total_trades else float('nan')
             
             scores.append(score)
             all_metrics.append(metrics.to_dict())
@@ -170,7 +174,7 @@ class SensitivityAnalyzer:
         for param_name, result in self.results.items():
             if result.sensitivity_index < sensitivity_threshold:
                 # Use value with best score
-                best_idx = np.argmax(result.scores)
+                best_idx = np.nanargmax(result.scores)
                 robust[param_name] = result.values[best_idx]
         return robust
     
@@ -298,6 +302,7 @@ class SensitivityAnalyzer:
         
         # Evaluate grid
         scores = np.zeros((n_points, n_points))
+        selections = {}
         
         for i, v1 in enumerate(tqdm(values1, desc="2D Sensitivity")):
             for j, v2 in enumerate(values2):
@@ -306,11 +311,11 @@ class SensitivityAnalyzer:
                 params[param2] = v2
                 
                 config = BacktestConfig(**params)
-                runner = BacktestRunner(config)
+                runner = BacktestRunner(config, selections)
                 results = runner.run_backtest(data, progress=False)
                 
                 metrics = results.get('metrics', PerformanceMetrics())
-                scores[i, j] = self.objective_func(metrics)
+                scores[i, j] = self.objective_func(metrics) if metrics.total_trades else np.nan
         
         # Plot heatmap
         fig, ax = plt.subplots(figsize=figsize)
@@ -324,9 +329,10 @@ class SensitivityAnalyzer:
                    'k*', markersize=15, label='Baseline')
         
         # Mark best
-        best_idx = np.unravel_index(np.argmax(scores), scores.shape)
-        ax.plot(values2[best_idx[1]], values1[best_idx[0]], 
-               'r*', markersize=15, label='Best')
+        if not np.isnan(scores).all():
+            best_idx = np.unravel_index(np.nanargmax(scores), scores.shape)
+            ax.plot(values2[best_idx[1]], values1[best_idx[0]], 
+                   'r*', markersize=15, label='Best')
         
         ax.set_xlabel(param2, fontsize=12)
         ax.set_ylabel(param1, fontsize=12)
@@ -369,6 +375,7 @@ def robustness_test(
     """
     rng = np.random.default_rng()
     scores = []
+    selections = {}
     
     for _ in tqdm(range(n_samples), desc="Robustness Test"):
         # Perturb parameters
@@ -386,7 +393,7 @@ def robustness_test(
         
         # Evaluate
         config = BacktestConfig(**params)
-        runner = BacktestRunner(config)
+        runner = BacktestRunner(config, selections)
         results = runner.run_backtest(data, progress=False)
         
         metrics = results.get('metrics', PerformanceMetrics())
@@ -401,7 +408,7 @@ def robustness_test(
         'min_score': np.min(valid_scores),
         'max_score': np.max(valid_scores),
         'positive_ratio': np.mean(valid_scores > 0),
-        'consistency': 1 - (np.std(valid_scores) / (np.mean(valid_scores) + 1e-8)),
+        'consistency': 1 - (np.std(valid_scores) / (abs(np.mean(valid_scores)) + 1e-8)),
         'n_samples': n_samples,
         'perturbation_pct': perturbation_pct
     }

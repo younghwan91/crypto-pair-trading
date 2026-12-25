@@ -7,7 +7,7 @@ to ensure compatibility with the trading engine.
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Union
 import pandas as pd
 import logging
 
@@ -21,7 +21,7 @@ class Strategy(ABC):
     
     Strategies must implement:
     - on_bar(): Called on each new bar of data
-    - on_signal(): Called to generate trading signals
+    - calculate_signal(): Called to generate trading signals
     """
     
     def __init__(self, name: str, config: Dict = None):
@@ -38,7 +38,7 @@ class Strategy(ABC):
         self,
         timestamp: datetime,
         data: Dict[str, Dict[str, float]]
-    ) -> Optional[Dict]:
+    ) -> Union[List[Dict], Dict, None]:
         """
         Called on each new bar of market data.
         
@@ -47,7 +47,7 @@ class Strategy(ABC):
             data: Dict of symbol -> OHLCV data
             
         Returns:
-            Signal dict or None
+            Signal dicts for this bar: a list, a single dict or None
         """
         pass
     

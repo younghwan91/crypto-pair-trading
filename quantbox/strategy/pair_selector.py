@@ -16,6 +16,7 @@ from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from quantbox.strategy.filters import FilterPipeline, create_default_pipeline, FilterResult
+from quantbox.core.timeline import drop_bad_bars
 from quantbox.data.preprocessor import DataPreprocessor, PairData
 
 
@@ -81,9 +82,6 @@ class PairSelector:
         self.preprocessor = preprocessor or DataPreprocessor()
         self.max_pairs = max_pairs
         self.n_jobs = n_jobs
-        
-        # Cache
-        self._candidates_cache: Dict[Tuple, PairCandidate] = {}
     
     def select_pairs(
         self,
@@ -102,6 +100,7 @@ class PairSelector:
         Returns:
             List of PairCandidate sorted by score
         """
+        data = drop_bad_bars(data)
         symbols = list(data.keys())
         logger.info(f"Selecting pairs from {len(symbols)} symbols")
         
@@ -123,7 +122,8 @@ class PairSelector:
                     candidates.append(candidate)
         else:
             # Parallel processing
-            with ThreadPoolExecutor(max_workers=self.n_jobs) as executor:
+            workers = self.n_jobs if self.n_jobs > 0 else None  # -1: all CPUs
+            with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
                     executor.submit(
                         self._evaluate_pair, s1, s2, data, min_data_points
@@ -143,7 +143,9 @@ class PairSelector:
                         candidates.append(candidate)
         
         # Sort by score
-        candidates.sort(key=lambda x: x.combined_score, reverse=True)
+        # The pair key breaks ties, so threads finishing in another order do
+        # not change which pairs survive the cut
+        candidates.sort(key=lambda x: (-x.combined_score, x.pair_key))
         
         # Limit number of pairs
         selected = candidates[:self.max_pairs]
@@ -179,6 +181,7 @@ class PairSelector:
             # Apply filters
             passed, score, results = self.pipeline.apply(
                 close1, close2,
+                stop_on_failure=True,  # only passing pairs are used
                 volume1=vol1,
                 volume2=vol2
             )
@@ -201,7 +204,6 @@ class PairSelector:
             
             if 'half_life' in results:
                 candidate.half_life = results['half_life'].metadata.get('half_life', 0)
-                candidate.hedge_ratio = results['half_life'].metadata.get('hedge_ratio', 1)
             
             if 'hurst' in results:
                 candidate.hurst = results['hurst'].metadata.get('hurst', 0.5)
@@ -210,6 +212,7 @@ class PairSelector:
             if passed:
                 log1 = np.log(close1)
                 log2 = np.log(close2)
+                candidate.hedge_ratio = np.polyfit(log2, log1, 1)[0]
                 spread = log1 - candidate.hedge_ratio * log2
                 candidate.spread_std = spread.std()
                 candidate.current_z_score = (spread.iloc[-1] - spread.mean()) / candidate.spread_std
@@ -217,7 +220,7 @@ class PairSelector:
             return candidate
             
         except Exception as e:
-            logger.debug(f"Error evaluating {symbol1}/{symbol2}: {e}")
+            logger.warning(f"Error evaluating {symbol1}/{symbol2}: {e}")
             return None
     
     def select_tradeable_pairs(
@@ -259,7 +262,7 @@ class PairSelector:
         
         Args:
             candidates: List of pair candidates
-            weights: Dict of metric -> weight (default equal weights)
+            weights: Dict of metric -> weight (default: see below)
             
         Returns:
             Sorted list of candidates
@@ -298,11 +301,8 @@ class PairSelector:
             
             return score
         
-        # Calculate and sort
-        for c in candidates:
-            c.combined_score = calculate_rank_score(c)
-        
-        candidates.sort(key=lambda x: x.combined_score, reverse=True)
+        # combined_score is an input: overwriting it would change the next ranking
+        candidates.sort(key=calculate_rank_score, reverse=True)
         
         return candidates
     
@@ -329,10 +329,6 @@ class PairSelector:
             })
         
         return pd.DataFrame(records)
-    
-    def clear_cache(self):
-        """Clear the candidates cache."""
-        self._candidates_cache.clear()
 
 
 def select_pairs_from_data(
@@ -345,7 +341,9 @@ def select_pairs_from_data(
     
     Args:
         data: Dict of symbol -> OHLCV DataFrame
-        config: Optional configuration for filter thresholds
+        config: Optional limits: min_correlation, max_correlation, coint_pvalue,
+            min_half_life, max_half_life, min_hedge_ratio, max_hedge_ratio,
+            stationarity_pvalue, max_pairs
         progress: Show progress bar
         
     Returns:
@@ -357,6 +355,12 @@ def select_pairs_from_data(
     )
     
     config = config or {}
+    unknown = config.keys() - {
+        'min_correlation', 'max_correlation', 'coint_pvalue', 'min_half_life', 'max_half_life',
+        'min_hedge_ratio', 'max_hedge_ratio', 'stationarity_pvalue', 'max_pairs'
+    }
+    if unknown:
+        raise ValueError(f"Unknown settings: {sorted(unknown)}")
     
     # Create pipeline with config
     pipeline = FilterPipeline([

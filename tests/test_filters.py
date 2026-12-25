@@ -155,7 +155,7 @@ class TestVolumeFilter:
         assert result.passed == True
     
     def test_insufficient_volume(self):
-        filter = VolumeFilter(min_volume=10000)
+        filter = VolumeFilter(min_volume=10001)  # 100 * 100 traded per bar
         
         series1 = pd.Series([100] * 50)
         series2 = pd.Series([100] * 50)

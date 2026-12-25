@@ -5,7 +5,7 @@ Provides centralized configuration handling with validation,
 environment-based settings, and type safety.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Optional, List, Dict, Any
 from enum import Enum
 import json
@@ -47,12 +47,22 @@ class Interval(Enum):
         return self.minutes * 60 * 1000
 
 
+def _testnet_from_env() -> bool:
+    """BINANCE_TESTNET as a flag. A typo must not silently mean real money."""
+    value = os.environ.get("BINANCE_TESTNET", "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    raise ValueError("BINANCE_TESTNET must be true or false")
+
+
 @dataclass
 class ExchangeConfig:
     """Exchange connection configuration."""
-    api_key: str = ""
-    api_secret: str = ""
-    testnet: bool = False
+    api_key: str = field(default="", repr=False)  # never in logs
+    api_secret: str = field(default="", repr=False)
+    testnet: Optional[bool] = None  # None: read BINANCE_TESTNET
     rate_limit: float = 0.5  # seconds between requests
     max_retries: int = 3
     retry_delay: float = 2.0
@@ -64,6 +74,8 @@ class ExchangeConfig:
             self.api_key = os.environ.get("BINANCE_API_KEY", "")
         if not self.api_secret:
             self.api_secret = os.environ.get("BINANCE_API_SECRET", "")
+        if self.testnet is None:
+            self.testnet = _testnet_from_env()
 
     @property
     def has_credentials(self) -> bool:
@@ -80,8 +92,6 @@ class ExchangeConfig:
     @classmethod
     def from_env(cls, testnet: Optional[bool] = None) -> "ExchangeConfig":
         """Load exchange config from environment variables."""
-        if testnet is None:
-            testnet = os.environ.get("BINANCE_TESTNET", "").lower() in ("1", "true", "yes")
         return cls(testnet=testnet)
 
     @classmethod
@@ -89,7 +99,7 @@ class ExchangeConfig:
         """Load non-secret exchange settings from JSON; credentials come from env."""
         with open(filepath, 'r') as f:
             data = json.load(f)
-        return cls(testnet=data.get('testnet', False))
+        return cls(testnet=data.get('testnet'))
 
 
 @dataclass
@@ -125,18 +135,19 @@ class StrategyConfig:
     # Formation/Trading window
     formation_periods: int = 240  # in bars
     trading_periods: int = 24  # in bars
+    
+    def __post_init__(self):
+        self.hedge_ratio_bounds = tuple(self.hedge_ratio_bounds)  # JSON gives a list
 
 
 @dataclass
 class RiskConfig:
-    """Risk management configuration."""
+    """Limits and costs applied by TradingEngine. It has no automatic stop: exits come from the strategy."""
     max_position_size: float = 0.1  # 10% of portfolio
     max_drawdown: float = 0.2  # 20% max drawdown
     leverage: int = 1
     trading_fee: float = 0.0005  # 0.05%
     slippage: float = 0.001  # 0.1%
-    stop_loss_pct: float = 0.05  # 5%
-    take_profit_pct: float = 0.10  # 10%
 
 
 @dataclass
@@ -167,12 +178,20 @@ class OptimizationConfig:
         "exit_zscore": (-0.5, 0.5),
         "max_holding_periods": (10, 200),
     })
+    
+    def __post_init__(self):
+        self.param_bounds = {k: tuple(v) for k, v in self.param_bounds.items()}  # JSON gives lists
 
 
 @dataclass
 class Config:
     """
     Master configuration class that aggregates all config components.
+    
+    TradingEngine reads mode, exchange, risk, backtest.initial_capital and
+    data.quote_currency. The other fields are storage for your own scripts:
+    pass them on yourself, e.g. to PairTradingStrategy or DataCache.
+    BacktestRunner has its own quantbox.backtest.BacktestConfig.
     
     Usage:
         config = Config.from_file("config.json")
@@ -203,6 +222,11 @@ class Config:
     
     def _validate(self):
         """Validate configuration values."""
+        self.mode = TradingMode(self.mode)  # accepts "paper" too
+        if not isinstance(self.backtest, BacktestConfig):
+            raise TypeError("Config.backtest needs quantbox.core.config.BacktestConfig; "
+                            "quantbox.backtest.BacktestConfig goes to BacktestRunner")
+        
         if self.strategy.entry_zscore <= self.strategy.exit_zscore:
             raise ValueError("entry_zscore must be greater than exit_zscore")
         
@@ -230,10 +254,25 @@ class Config:
         with open(filepath, 'r') as f:
             data = json.load(f)
         
+        unknown = data.keys() - cls.__dataclass_fields__.keys()
+        if unknown:
+            raise ValueError(f"Unknown settings in {filepath}: {sorted(unknown)}")
+        
+        exchange = data.get('exchange', {})
+        if exchange.get('api_key') or exchange.get('api_secret'):
+            raise ValueError(
+                "API credentials do not belong in a config file; "
+                "set BINANCE_API_KEY / BINANCE_API_SECRET (see .env.example)."
+            )
+        
+        # A file saved without BINANCE_TESTNET must not turn the testnet off
+        if exchange.get('testnet') is False and _testnet_from_env():
+            exchange = {**exchange, 'testnet': True}
+        
         return cls(
             mode=TradingMode(data.get('mode', 'backtest')),
             interval=data.get('interval', '15m'),
-            exchange=ExchangeConfig(**data.get('exchange', {})),
+            exchange=ExchangeConfig(**exchange),
             data=DataConfig(**data.get('data', {})),
             strategy=StrategyConfig(**data.get('strategy', {})),
             risk=RiskConfig(**data.get('risk', {})),
@@ -244,40 +283,12 @@ class Config:
         )
     
     def to_dict(self) -> Dict[str, Any]:
-        """Convert configuration to dictionary."""
-        return {
-            'mode': self.mode.value,
-            'interval': self.interval,
-            'exchange': {
-                'testnet': self.exchange.testnet,
-                'rate_limit': self.exchange.rate_limit,
-            },
-            'data': {
-                'cache_dir': self.data.cache_dir,
-                'quote_currency': self.data.quote_currency,
-                'n_coins': self.data.n_coins,
-                'intervals': self.data.intervals,
-            },
-            'strategy': {
-                'correlation_threshold': self.strategy.correlation_threshold,
-                'cointegration_pvalue': self.strategy.cointegration_pvalue,
-                'entry_zscore': self.strategy.entry_zscore,
-                'exit_zscore': self.strategy.exit_zscore,
-                'stop_loss_zscore': self.strategy.stop_loss_zscore,
-                'formation_periods': self.strategy.formation_periods,
-                'trading_periods': self.strategy.trading_periods,
-            },
-            'risk': {
-                'max_position_size': self.risk.max_position_size,
-                'leverage': self.risk.leverage,
-                'trading_fee': self.risk.trading_fee,
-                'slippage': self.risk.slippage,
-            },
-            'backtest': {
-                'initial_capital': self.backtest.initial_capital,
-                'train_test_split': self.backtest.train_test_split,
-            },
-        }
+        """Every setting except the API credentials, which stay in the environment."""
+        data = asdict(self)
+        data['mode'] = self.mode.value
+        for secret in ('api_key', 'api_secret'):
+            del data['exchange'][secret]
+        return data
     
     def save(self, filepath: str):
         """Save configuration to JSON file."""

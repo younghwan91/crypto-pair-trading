@@ -25,7 +25,7 @@ class TransactionCosts:
     
     # Commission structure
     maker_fee: float = 0.0002  # 0.02% maker fee (limit orders)
-    taker_fee: float = 0.0004  # 0.04% taker fee (market orders)
+    taker_fee: float = 0.0005  # 0.05% taker fee (market orders)
     
     # Slippage parameters
     slippage_model: SlippageModel = SlippageModel.VOLUME_IMPACT
@@ -56,7 +56,7 @@ class TransactionCosts:
             price: Current market price
             quantity: Order quantity
             is_buy: True if buying, False if selling
-            volume: Average daily volume (for volume impact)
+            volume: Average daily volume in quote currency (USDT), not coins (for volume impact)
             spread: Current bid-ask spread (for spread-based)
             
         Returns:
@@ -109,7 +109,7 @@ class TransactionCosts:
             quantity: Trade quantity
             is_buy: Buy or sell
             is_maker: Maker (limit) or taker (market) order
-            volume: Average daily volume
+            volume: Average daily volume in quote currency (USDT), not coins
             spread: Current spread
             holding_periods: Number of 8h periods held (for funding)
             
@@ -141,7 +141,7 @@ class TransactionCosts:
             'slippage': slippage_cost,
             'funding': funding_cost,
             'total': total,
-            'total_bps': (total / notional) * 10000
+            'total_bps': (total / notional) * 10000 if notional > 0 else 0.0
         }
     
     def estimate_roundtrip_cost(
@@ -159,7 +159,7 @@ class TransactionCosts:
             entry_price: Entry price
             quantity: Position size
             is_maker: Using limit orders
-            volume: Average daily volume
+            volume: Average daily volume in quote currency (USDT), not coins
             expected_holding_8h: Expected holding period in 8h blocks
             
         Returns:
@@ -167,13 +167,13 @@ class TransactionCosts:
         """
         # Entry costs
         entry = self.calculate_total_cost(
-            entry_price, quantity, True, is_maker, volume
+            entry_price, quantity, True, is_maker, volume,
+            holding_periods=expected_holding_8h  # funding, paid while holding
         )
         
         # Exit costs (assume similar conditions)
         exit_cost = self.calculate_total_cost(
-            entry_price, quantity, False, is_maker, volume,
-            holding_periods=expected_holding_8h
+            entry_price, quantity, False, is_maker, volume
         )
         
         return entry['total'] + exit_cost['total']
@@ -196,12 +196,12 @@ class TransactionCosts:
             entry_price: Entry price
             quantity: Position size
             is_maker: Using limit orders
-            volume: Average daily volume
+            volume: Average daily volume in quote currency (USDT), not coins
             expected_holding_8h: Expected holding period
             risk_multiple: Multiple of costs for safety margin
             
         Returns:
-            Minimum price change required (as percentage)
+            Minimum price change required, as a fraction (0.01 = 1%)
         """
         roundtrip = self.estimate_roundtrip_cost(
             entry_price, quantity, is_maker, volume, expected_holding_8h
@@ -218,11 +218,11 @@ def create_binance_futures_costs() -> TransactionCosts:
     
     Default fees (without VIP discount):
     - Maker: 0.02%
-    - Taker: 0.04%
+    - Taker: 0.05%
     """
     return TransactionCosts(
         maker_fee=0.0002,
-        taker_fee=0.0004,
+        taker_fee=0.0005,
         slippage_model=SlippageModel.VOLUME_IMPACT,
         impact_coefficient=0.1,
         funding_rate_8h=0.0001

@@ -34,14 +34,15 @@ class OptimizationResult:
     method: str
     num_evaluations: int
     convergence_history: List[float] = None
+    maximize: bool = True
     
     def to_dataframe(self) -> pd.DataFrame:
-        """Convert results to DataFrame."""
+        """Convert results to DataFrame, best score first."""
         data = []
         for params, score in zip(self.all_params, self.all_scores):
             row = {**params, 'score': score}
             data.append(row)
-        return pd.DataFrame(data).sort_values('score', ascending=False)
+        return pd.DataFrame(data).sort_values('score', ascending=not self.maximize)
 
 
 class ParameterOptimizer(ABC):
@@ -62,13 +63,16 @@ class ParameterOptimizer(ABC):
         self.param_bounds = param_bounds
         self.objective_func = objective_func or self._default_objective
         self.maximize = maximize
-        
-        # Results tracking
+        self._reset()
+    
+    def _reset(self):
+        """Start a run without results from an earlier one."""
         self.all_params: List[Dict] = []
         self.all_scores: List[float] = []
         self.best_params: Dict = None
-        self.best_score: float = float('-inf') if maximize else float('inf')
+        self.best_score: float = float('-inf') if self.maximize else float('inf')
         self.best_metrics: PerformanceMetrics = None
+        self._selections: Dict = {}  # valid for the data of one run
     
     @abstractmethod
     def optimize(
@@ -92,7 +96,7 @@ class ParameterOptimizer(ABC):
         
         # Create config from params
         config = BacktestConfig(**params)
-        runner = BacktestRunner(config)
+        runner = BacktestRunner(config, self._selections)
         
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -101,11 +105,16 @@ class ParameterOptimizer(ABC):
         metrics = results.get('metrics', PerformanceMetrics())
         score = self.objective_func(metrics)
         
-        # Handle NaN scores
-        if np.isnan(score):
+        # NaN and infinite ratios (profit factor without a loss) are undefined, not
+        # best; so is a run without trades, whose 0.0 would beat every loss
+        if metrics.total_trades == 0 or not np.isfinite(score):
             score = float('-inf') if self.maximize else float('inf')
         
         return score, metrics
+    
+    def _warn_if_nothing_scored(self):
+        if self.best_params is None:
+            logger.warning("No parameter set made a trade with a defined score: best_params is None")
     
     def _update_best(
         self,
@@ -152,6 +161,8 @@ class GridSearchOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run grid search optimization."""
+        self._reset()
+
         
         # Generate parameter grid
         param_names = list(self.param_bounds.keys())
@@ -176,6 +187,7 @@ class GridSearchOptimizer(ParameterOptimizer):
             score, metrics = self._evaluate(params, data)
             self._update_best(params, score, metrics)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -183,6 +195,7 @@ class GridSearchOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='grid_search',
+            maximize=self.maximize,
             num_evaluations=total
         )
 
@@ -213,6 +226,8 @@ class RandomSearchOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run random search optimization."""
+        self._reset()
+
         
         logger.info(f"Random search: {self.n_iterations} iterations")
         
@@ -229,6 +244,7 @@ class RandomSearchOptimizer(ParameterOptimizer):
             score, metrics = self._evaluate(params, data)
             self._update_best(params, score, metrics)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -236,6 +252,7 @@ class RandomSearchOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='random_search',
+            maximize=self.maximize,
             num_evaluations=self.n_iterations
         )
 
@@ -259,6 +276,8 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
         seed: int = None
     ):
         super().__init__(param_bounds, objective_func, maximize)
+        if population_size < 4:
+            raise ValueError("population_size must be at least 4 (one target, three donors)")
         self.population_size = population_size
         self.max_iterations = max_iterations
         self.mutation = mutation
@@ -274,6 +293,8 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run differential evolution optimization."""
+        self._reset()
+        self.convergence_history = []
         
         param_names = list(self.param_bounds.keys())
         n_dims = len(param_names)
@@ -331,6 +352,7 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
             # Track convergence
             self.convergence_history.append(self.best_score)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -338,6 +360,7 @@ class DifferentialEvolutionOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='differential_evolution',
+            maximize=self.maximize,
             num_evaluations=len(self.all_scores),
             convergence_history=self.convergence_history
         )
@@ -356,7 +379,8 @@ class BayesianOptimizer(ParameterOptimizer):
     """
     Bayesian optimization using Gaussian Process surrogate model.
     
-    Efficient for expensive objective functions.
+    Efficient for expensive objective functions. Needs scikit-learn, which is
+    not a dependency of this project; without it the search is random.
     """
     
     def __init__(
@@ -373,6 +397,7 @@ class BayesianOptimizer(ParameterOptimizer):
         self.n_iterations = n_iterations
         self.n_initial = n_initial
         self.exploration_weight = exploration_weight
+        self.seed = seed
         self.rng = np.random.default_rng(seed)
         
         self.X_observed = []
@@ -385,6 +410,8 @@ class BayesianOptimizer(ParameterOptimizer):
         **kwargs
     ) -> OptimizationResult:
         """Run Bayesian optimization."""
+        self._reset()
+        self.X_observed, self.y_observed = [], []
         
         try:
             from sklearn.gaussian_process import GaussianProcessRegressor
@@ -393,7 +420,7 @@ class BayesianOptimizer(ParameterOptimizer):
             logger.warning("sklearn not available, falling back to random search")
             fallback = RandomSearchOptimizer(
                 self.param_bounds, self.n_iterations, 
-                self.objective_func, self.maximize
+                self.objective_func, self.maximize, self.seed
             )
             return fallback.optimize(data, progress)
         
@@ -433,6 +460,9 @@ class BayesianOptimizer(ParameterOptimizer):
         for _ in iterator:
             X = np.array(self.X_observed)
             y = np.array(self.y_observed)
+            # A failed evaluation scores -inf, which a GP cannot fit
+            finite = np.isfinite(y)
+            y[~finite] = y[finite].min() if finite.any() else 0.0
             
             # Fit GP
             gp.fit(X, y)
@@ -448,6 +478,7 @@ class BayesianOptimizer(ParameterOptimizer):
             self.X_observed.append(x_next)
             self.y_observed.append(score if self.maximize else -score)
         
+        self._warn_if_nothing_scored()
         return OptimizationResult(
             best_params=self.best_params,
             best_score=self.best_score,
@@ -455,6 +486,7 @@ class BayesianOptimizer(ParameterOptimizer):
             all_params=self.all_params,
             all_scores=self.all_scores,
             method='bayesian_optimization',
+            maximize=self.maximize,
             num_evaluations=len(self.all_scores)
         )
     
@@ -505,7 +537,7 @@ def optimize_strategy(
     Args:
         data: Historical data
         param_bounds: Parameter bounds
-        method: 'grid', 'random', 'de', or 'bayesian'
+        method: 'grid_search', 'random', 'differential_evolution' or 'bayesian'
         objective: 'sharpe', 'calmar', 'return', or 'sortino'
         
     Returns:
@@ -524,7 +556,7 @@ def optimize_strategy(
         raise ValueError(f"Unknown objective: {objective}")
     
     # Create optimizer
-    if method == 'grid':
+    if method in ['grid', 'grid_search']:
         optimizer = GridSearchOptimizer(param_bounds, objective_func=obj_func, **kwargs)
     elif method == 'random':
         optimizer = RandomSearchOptimizer(param_bounds, objective_func=obj_func, **kwargs)
